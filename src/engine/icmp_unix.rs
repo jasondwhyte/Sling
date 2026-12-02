@@ -267,7 +267,7 @@ pub fn read_arp_table() -> HashMap<Ipv4Addr, String> {
 }
 
 pub fn reverse_dns_unix(ip: IpAddr) -> Option<String> {
-    let mut host_buf = [0i8; 256];
+    let mut host_buf = [0 as libc::c_char; 256];
     let rc = match ip {
         IpAddr::V4(v4) => {
             let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -312,7 +312,8 @@ pub fn reverse_dns_unix(ip: IpAddr) -> Option<String> {
     let bytes: Vec<u8> = host_buf
         .iter()
         .take_while(|&&b| b != 0)
-        .map(|&b| b as u8)
+        // `c_char` is i8 on x86_64 but u8 on aarch64; to_ne_bytes works for both.
+        .map(|&b| b.to_ne_bytes()[0])
         .collect();
     let name = String::from_utf8(bytes).ok()?.trim().to_string();
     if name.is_empty() || name == ip.to_string() {
