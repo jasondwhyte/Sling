@@ -1,0 +1,9 @@
+/target
+/dist
+**/*.rs.bk
+*.pdb
+sling.json
+sling-export-*.json
+sling-export-*.csv
+.DS_Store
+Thumbs.db

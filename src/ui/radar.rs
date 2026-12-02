@@ -1,0 +1,431 @@
+use crate::filter::HostFilter;
+use crate::model::{service_name, EngineSnapshot, HostAnnotation, HostStatus, HostTelemetry};
+use crate::ui::theme::{format_rtt, mono, paint_glow_dot, sans, with_alpha, Palette};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+use std::net::IpAddr;
+use std::time::Instant;
+
+#[derive(Default)]
+pub struct RadarViewState {
+    /// Smoothed normalized radial positions per IP for silky 60fps spring drift.
+    pub smooth_radius: HashMap<IpAddr, f32>,
+    pub sweep_angle: f32,
+}
+
+/// Logarithmic RTT mapping into [0.10, 0.94] normalized radar radius.
+/// Ring markers sit at 1ms, 5ms, 25ms, 100ms, 250ms.
+pub fn log_rtt_radius(rtt_ms: f32) -> f32 {
+    let clamped = rtt_ms.clamp(0.15, 350.0);
+    // log10(0.15) = -0.824, log10(350) = 2.544
+    let lo = 0.15f32.log10();
+    let hi = 350.0f32.log10();
+    let t = ((clamped.log10() - lo) / (hi - lo)).clamp(0.0, 1.0);
+    0.11 + t * 0.83
+}
+
+pub fn render_orbital_radar(
+    ui: &mut egui::Ui,
+    snap: &EngineSnapshot,
+    annotations: &HashMap<String, HostAnnotation>,
+    filter: &HostFilter,
+    selected_host: &mut Option<IpAddr>,
+    radar_state: &mut RadarViewState,
+    p: &Palette,
+    dt: f32,
+) {
+    let available = ui.available_size();
+    let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    // Matte canvas surface
+    painter.rect_filled(rect, CornerRadius::ZERO, p.bg_canvas);
+
+    let center = rect.center();
+    let max_r = (rect.width().min(rect.height()) * 0.5 - 38.0).max(60.0);
+    let now = Instant::now();
+
+    // Subtle radial background gradient rings in Obsidian mode
+    if p.dark {
+        painter.circle_filled(center, max_r * 1.03, Color32::from_rgba_unmultiplied(14, 20, 32, 190));
+        painter.circle_filled(center, max_r * 0.68, Color32::from_rgba_unmultiplied(16, 24, 39, 130));
+        painter.circle_filled(center, max_r * 0.34, Color32::from_rgba_unmultiplied(16, 185, 129, 12));
+    } else {
+        painter.circle_filled(center, max_r * 1.03, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
+    }
+
+    // Concentric logarithmic RTT rings
+    let rings: &[(f32, &str)] = &[
+        (1.0, "1ms"),
+        (5.0, "5ms"),
+        (25.0, "25ms"),
+        (100.0, "100ms"),
+        (250.0, "250ms"),
+    ];
+
+    for &(ms, label) in rings {
+        let r = log_rtt_radius(ms) * max_r;
+        painter.circle_stroke(center, r, Stroke::new(1.0_f32, p.graticule));
+        let lbl_pos = Pos2::new(center.x + 5.0, center.y - r + 2.0);
+        painter.text(
+            lbl_pos,
+            Align2::LEFT_TOP,
+            label,
+            mono(9.5),
+            with_alpha(p.text_muted, 185),
+        );
+    }
+
+    // Outer timeout perimeter bezel
+    painter.circle_stroke(center, max_r, Stroke::new(1.1_f32, p.border_strong));
+
+    // Group angular sector dividers & perimeter labels
+    let num_groups = snap.group_meta.len().max(1);
+    let sector_span = TAU / num_groups as f32;
+    let start_offset = -std::f32::consts::FRAC_PI_2; // 12 o'clock
+
+    for (gi, (_gid, gname, gaccent)) in snap.group_meta.iter().enumerate() {
+        let a0 = start_offset + gi as f32 * sector_span;
+        let a_mid = a0 + sector_span * 0.5;
+        let gcol = p.group_color(*gaccent);
+
+        if num_groups > 1 {
+            let p_in = Pos2::new(center.x + a0.cos() * (max_r * 0.09), center.y + a0.sin() * (max_r * 0.09));
+            let p_out = Pos2::new(center.x + a0.cos() * max_r, center.y + a0.sin() * max_r);
+            painter.line_segment([p_in, p_out], Stroke::new(1.0_f32, with_alpha(p.border_strong, 130)));
+        }
+
+        // Subtle curved arc accent along the outer bezel
+        let arc_steps = 28usize;
+        let pad = 0.035f32.min(sector_span * 0.08);
+        let mut arc_pts = Vec::with_capacity(arc_steps + 1);
+        for s in 0..=arc_steps {
+            let f = s as f32 / arc_steps as f32;
+            let ang = (a0 + pad) + f * (sector_span - pad * 2.0);
+            arc_pts.push(Pos2::new(
+                center.x + ang.cos() * (max_r + 2.5),
+                center.y + ang.sin() * (max_r + 2.5),
+            ));
+        }
+        painter.add(egui::Shape::line(arc_pts, Stroke::new(2.2_f32, with_alpha(gcol, 165))));
+
+        // Count active hosts in this sector
+        let alive_in_g = snap
+            .hosts
+            .values()
+            .filter(|h| h.group_index == gi && h.status.is_reachable())
+            .count();
+
+        let label_r = max_r + 16.0;
+        let lpos = Pos2::new(center.x + a_mid.cos() * label_r, center.y + a_mid.sin() * label_r);
+        let align = if a_mid.cos() > 0.25 {
+            Align2::LEFT_CENTER
+        } else if a_mid.cos() < -0.25 {
+            Align2::RIGHT_CENTER
+        } else if a_mid.sin() < 0.0 {
+            Align2::CENTER_BOTTOM
+        } else {
+            Align2::CENTER_TOP
+        };
+        let sector_lbl = format!("{} ({})", gname, alive_in_g);
+        painter.text(lpos, align, sector_lbl, sans(11.0), gcol);
+    }
+
+    // Active CIDR sweep radar beam
+    if snap.sweep_in_progress && !snap.paused {
+        radar_state.sweep_angle = (radar_state.sweep_angle + dt * 2.4) % TAU;
+        let beam_ang = radar_state.sweep_angle;
+        // Trailing phosphor wedge (6 slices)
+        for i in 0..8 {
+            let frac = i as f32 / 8.0;
+            let a1 = beam_ang - frac * 0.42;
+            let a2 = beam_ang - (frac + 1.0 / 8.0) * 0.42;
+            let alpha = ((1.0 - frac).powf(2.0) * if p.dark { 28.0 } else { 16.0 }) as u8;
+            let tri = vec![
+                center,
+                Pos2::new(center.x + a1.cos() * max_r, center.y + a1.sin() * max_r),
+                Pos2::new(center.x + a2.cos() * max_r, center.y + a2.sin() * max_r),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                tri,
+                with_alpha(p.cyan, alpha),
+                Stroke::NONE,
+            ));
+        }
+        let tip = Pos2::new(center.x + beam_ang.cos() * max_r, center.y + beam_ang.sin() * max_r);
+        painter.line_segment([center, tip], Stroke::new(1.4_f32, with_alpha(p.cyan, 170)));
+    }
+
+    // Center origin node
+    paint_glow_dot(&painter, center, 4.5, p.cyan, p.dark, 0.9);
+    painter.circle_stroke(center, 11.0, Stroke::new(1.0_f32, with_alpha(p.cyan, 80)));
+
+    // Compute visible host node positions & hit-testing
+    let hover_pos = response.hover_pos();
+    let mut hovered_ip: Option<(IpAddr, Pos2)> = None;
+    let mut best_hover_dist = 15.0f32;
+    let ease = 1.0 - (-dt.clamp(0.001, 0.1) * 7.5).exp();
+    let filter_active = !filter.is_empty();
+
+    // Collect renderable hosts (ever_seen OR explicit endpoints)
+    let mut nodes: Vec<(&HostTelemetry, Pos2, f32, bool)> = Vec::new();
+    for ip in &snap.host_order {
+        let Some(host) = snap.hosts.get(ip) else {
+            continue;
+        };
+        if !host.ever_seen && !host.is_explicit_endpoint {
+            continue;
+        }
+        let target_r_norm = match host.status {
+            HostStatus::Alive | HostStatus::Degraded => {
+                log_rtt_radius(host.last_rtt_ms.unwrap_or(50.0))
+            }
+            HostStatus::Down => 0.995,
+            HostStatus::Unknown => 0.96,
+        };
+        let entry_r = radar_state
+            .smooth_radius
+            .entry(*ip)
+            .or_insert(target_r_norm);
+        *entry_r += (target_r_norm - *entry_r) * ease;
+
+        let g_start = start_offset + (host.group_index as f32) * sector_span;
+        let margin = (sector_span * 0.08).min(0.14);
+        let usable = (sector_span - margin * 2.0).max(0.05);
+        let angle = g_start + margin + host.sector_slot * usable;
+
+        let px = center.x + angle.cos() * (*entry_r * max_r);
+        let py = center.y + angle.sin() * (*entry_r * max_r);
+        let pos = Pos2::new(px, py);
+
+        let ann = annotations.get(&ip.to_string());
+        let matches = filter.matches(host, ann);
+
+        if let Some(hp) = hover_pos {
+            let d = hp.distance(pos);
+            if d < best_hover_dist {
+                best_hover_dist = d;
+                hovered_ip = Some((*ip, pos));
+            }
+        }
+        nodes.push((host, pos, *entry_r, matches));
+    }
+
+    // Draw radial tether for selected or hovered host first (underneath dots)
+    let focus_ip = hovered_ip.map(|(ip, _)| ip).or(*selected_host);
+    if let Some(fip) = focus_ip {
+        if let Some((host, pos, _, _)) = nodes.iter().find(|(h, _, _, _)| h.ip == fip) {
+            let col = p.rtt_color(host.last_rtt_ms, host.status);
+            painter.line_segment([center, *pos], Stroke::new(1.1_f32, with_alpha(col, 115)));
+        }
+    }
+
+    // Render all host nodes
+    for (host, pos, _, matches) in &nodes {
+        let is_selected = *selected_host == Some(host.ip);
+        let is_hovered = hovered_ip.map(|(ip, _)| ip) == Some(host.ip);
+        let key = host.ip.to_string();
+        let ann = annotations.get(&key);
+        let is_pinned = ann.map(|a| a.pinned).unwrap_or(false);
+
+        let base_col = p.rtt_color(host.last_rtt_ms, host.status);
+        let col = if filter_active && !matches && !is_selected {
+            with_alpha(base_col, 38)
+        } else {
+            base_col
+        };
+
+        let base_radius = if is_selected || is_hovered {
+            5.8
+        } else if is_pinned || host.is_explicit_endpoint {
+            4.6
+        } else {
+            3.8
+        };
+
+        // Fresh echo expanding ripple ring (< 650ms since reply)
+        if *matches || !filter_active {
+            if let Some(last_rx) = host.last_reply_at {
+                let age = now.duration_since(last_rx).as_secs_f32();
+                if age < 0.65 {
+                    let t = age / 0.65;
+                    let ripple_r = base_radius + t * 14.0;
+                    let alpha = ((1.0 - t).powf(1.8) * 140.0) as u8;
+                    painter.circle_stroke(*pos, ripple_r, Stroke::new(1.2_f32, with_alpha(base_col, alpha)));
+                }
+            }
+
+            // Jitter stability halo
+            if host.status.is_reachable() && host.jitter_ms > 2.0 {
+                let j_r = base_radius + (host.jitter_ms.ln_1p() * 2.4).min(11.0);
+                painter.circle_stroke(*pos, j_r, Stroke::new(1.0_f32, with_alpha(p.amber, 85)));
+            }
+        }
+
+        let glow_strength = if filter_active && !matches && !is_selected {
+            0.12
+        } else if is_selected || is_hovered {
+            1.35
+        } else {
+            0.9
+        };
+        paint_glow_dot(&painter, *pos, base_radius, col, p.dark, glow_strength);
+
+        if is_selected {
+            painter.circle_stroke(*pos, base_radius + 4.5, Stroke::new(1.5_f32, p.text_primary));
+        } else if is_pinned {
+            painter.circle_stroke(*pos, base_radius + 3.0, Stroke::new(1.1_f32, with_alpha(p.amber, 210)));
+        }
+
+        // Crisp inline label for pinned, selected, or sparse explicit endpoints
+        let show_label = is_selected
+            || is_hovered
+            || is_pinned
+            || (host.is_explicit_endpoint && nodes.len() <= 24 && (*matches || !filter_active));
+        if show_label {
+            let name = host.display_name(ann);
+            let short = if !name.is_empty() {
+                truncate_label(name, 16)
+            } else {
+                host.ip.to_string()
+            };
+            let lbl = format!("{} {}", short, format_rtt(host.last_rtt_ms));
+            painter.text(
+                Pos2::new(pos.x + base_radius + 5.0, pos.y - 5.0),
+                Align2::LEFT_CENTER,
+                lbl,
+                mono(10.0),
+                if is_selected || is_hovered {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                },
+            );
+        }
+    }
+
+    // Handle clicks
+    if response.clicked() {
+        if let Some((ip, _)) = hovered_ip {
+            *selected_host = Some(ip);
+        }
+    }
+
+    // Top-left subtle telemetry legend badge inside canvas
+    let badge_pos = rect.left_top() + Vec2::new(14.0, 12.0);
+    painter.text(
+        badge_pos,
+        Align2::LEFT_TOP,
+        "ORBITAL LATENCY RADAR",
+        mono(10.0),
+        p.text_muted,
+    );
+    painter.text(
+        badge_pos + Vec2::new(0.0, 14.0),
+        Align2::LEFT_TOP,
+        "radius = log RTT  |  halo = jitter  |  ripple = echo",
+        sans(10.0),
+        with_alpha(p.text_muted, 190),
+    );
+
+    // Floating precision hover HUD card
+    if let Some((ip, node_pos)) = hovered_ip {
+        if let Some(host) = snap.hosts.get(&ip) {
+            let ann = annotations.get(&ip.to_string());
+            paint_hover_hud(&painter, rect, node_pos, host, ann, p);
+        }
+    }
+}
+
+fn paint_hover_hud(
+    painter: &egui::Painter,
+    bounds: Rect,
+    anchor: Pos2,
+    host: &HostTelemetry,
+    ann: Option<&HostAnnotation>,
+    p: &Palette,
+) {
+    let w = 228.0;
+    let has_services = !host.open_ports.is_empty();
+    let h = if has_services { 96.0 } else { 78.0 };
+
+    let mut x = anchor.x + 14.0;
+    let mut y = anchor.y - h * 0.5;
+    if x + w > bounds.right() - 8.0 {
+        x = anchor.x - w - 14.0;
+    }
+    y = y.clamp(bounds.top() + 8.0, bounds.bottom() - h - 8.0);
+
+    let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+    let bg = if p.dark {
+        Color32::from_rgba_unmultiplied(12, 16, 24, 240)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 246)
+    };
+    painter.rect_filled(card, CornerRadius::same(8), bg);
+    painter.rect_stroke(card, CornerRadius::same(8), Stroke::new(1.0_f32, p.border_strong), egui::StrokeKind::Inside);
+
+    let col = p.rtt_color(host.last_rtt_ms, host.status);
+    let pad = card.left_top() + Vec2::new(10.0, 9.0);
+
+    // Row 1: IP + RTT
+    painter.text(pad, Align2::LEFT_TOP, host.ip.to_string(), mono(12.0), p.text_primary);
+    painter.text(
+        Pos2::new(card.right() - 10.0, pad.y),
+        Align2::RIGHT_TOP,
+        format_rtt(host.last_rtt_ms),
+        mono(12.0),
+        col,
+    );
+
+    // Row 2: Name / Vendor
+    let name = host.display_name(ann);
+    let sub = if !name.is_empty() {
+        truncate_label(name, 26)
+    } else if let Some(v) = host.vendor.as_deref() {
+        truncate_label(v, 26)
+    } else {
+        host.group_name.clone()
+    };
+    painter.text(pad + Vec2::new(0.0, 17.0), Align2::LEFT_TOP, sub, sans(11.0), p.text_secondary);
+
+    // Row 3: Jitter / Loss / Probe
+    let metrics = format!(
+        "JIT {:.1}ms  |  LOSS {:.0}%  |  {}",
+        host.jitter_ms,
+        host.recent_loss_pct(),
+        host.probe_method.badge()
+    );
+    painter.text(pad + Vec2::new(0.0, 36.0), Align2::LEFT_TOP, metrics, mono(9.5), p.text_muted);
+
+    // Row 4: Group + Device Kind
+    let meta = format!("{} · {}", host.group_name, host.device_kind.label());
+    painter.text(pad + Vec2::new(0.0, 52.0), Align2::LEFT_TOP, meta, sans(10.0), p.group_color(host.group_accent));
+
+    if has_services {
+        let svcs: Vec<String> = host
+            .open_ports
+            .iter()
+            .take(5)
+            .map(|&pt| format!("{}:{}", pt, service_name(pt)))
+            .collect();
+        painter.text(
+            pad + Vec2::new(0.0, 68.0),
+            Align2::LEFT_TOP,
+            svcs.join("  "),
+            mono(9.5),
+            p.cyan,
+        );
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}

@@ -1,0 +1,563 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Instant;
+
+pub const RTT_HISTORY_LEN: usize = 96;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LensMode {
+    Split,
+    Radar,
+    Wafers,
+    Table,
+}
+
+impl Default for LensMode {
+    fn default() -> Self {
+        Self::Split
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    Obsidian,
+    Daylight,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::Obsidian
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupAccent {
+    Cyan,
+    Emerald,
+    Violet,
+    Amber,
+    Rose,
+    Blue,
+}
+
+impl GroupAccent {
+    pub const ALL: [GroupAccent; 6] = [
+        GroupAccent::Cyan,
+        GroupAccent::Emerald,
+        GroupAccent::Violet,
+        GroupAccent::Amber,
+        GroupAccent::Rose,
+        GroupAccent::Blue,
+    ];
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            GroupAccent::Cyan => [6, 182, 212],
+            GroupAccent::Emerald => [16, 185, 129],
+            GroupAccent::Violet => [139, 92, 246],
+            GroupAccent::Amber => [245, 158, 11],
+            GroupAccent::Rose => [244, 63, 94],
+            GroupAccent::Blue => [59, 130, 246],
+        }
+    }
+}
+
+impl Default for GroupAccent {
+    fn default() -> Self {
+        Self::Cyan
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub accent: GroupAccent,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Raw target specs: CIDRs ("192.168.1.0/24"), IP ranges ("10.0.0.1-50"),
+    /// single IPs ("1.1.1.1"), or hostnames ("dns.quad9.net").
+    pub targets: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub groups: Vec<NetworkGroup>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostAnnotation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default)]
+    pub lens: LensMode,
+    #[serde(default)]
+    pub active_profile_id: String,
+    #[serde(default = "default_live_interval_ms")]
+    pub live_interval_ms: u64,
+    #[serde(default = "default_sweep_interval_secs")]
+    pub background_sweep_secs: u64,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub annotations: HashMap<String, HostAnnotation>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+fn default_live_interval_ms() -> u64 {
+    1000
+}
+
+fn default_sweep_interval_secs() -> u64 {
+    45
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostStatus {
+    Unknown,
+    Alive,
+    Degraded,
+    Down,
+}
+
+impl HostStatus {
+    pub fn is_reachable(self) -> bool {
+        matches!(self, HostStatus::Alive | HostStatus::Degraded)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HostStatus::Unknown => "Idle",
+            HostStatus::Alive => "Online",
+            HostStatus::Degraded => "Degraded",
+            HostStatus::Down => "Offline",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeMethod {
+    None,
+    Icmp,
+    TcpSyn,
+    TcpRst,
+}
+
+impl ProbeMethod {
+    pub fn badge(self) -> &'static str {
+        match self {
+            ProbeMethod::None => "--",
+            ProbeMethod::Icmp => "ICMP",
+            ProbeMethod::TcpSyn => "TCP",
+            ProbeMethod::TcpRst => "TCP-RST",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Unknown,
+    Router,
+    Server,
+    Windows,
+    Web,
+    Nas,
+    Printer,
+    Media,
+    Beacon,
+}
+
+impl DeviceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DeviceKind::Unknown => "Host",
+            DeviceKind::Router => "Gateway / Router",
+            DeviceKind::Server => "Linux / SSH",
+            DeviceKind::Windows => "Windows",
+            DeviceKind::Web => "Web Service",
+            DeviceKind::Nas => "NAS / Storage",
+            DeviceKind::Printer => "Printer",
+            DeviceKind::Media => "Camera / Media",
+            DeviceKind::Beacon => "WAN Beacon",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RttSample {
+    /// Milliseconds, or None when the probe timed out / dropped.
+    pub rtt_ms: Option<f32>,
+}
+
+/// Unique identity for a resolved target inside a profile.
+#[derive(Debug, Clone)]
+pub struct TargetEntry {
+    pub ip: IpAddr,
+    pub group_name: String,
+    pub group_index: usize,
+    pub group_accent: GroupAccent,
+    /// True if added explicitly as an endpoint/hostname rather than via a multi-host CIDR block.
+    pub is_explicit_endpoint: bool,
+    /// Optional label from the input (e.g., FQDN or comment).
+    pub input_label: Option<String>,
+    /// Deterministic angular slot [0.0, 1.0) inside its group's radar sector.
+    pub sector_slot: f32,
+}
+
+/// Represents a 16x16 /24 wafer slice belonging to a group.
+#[derive(Debug, Clone)]
+pub struct WaferBlock {
+    pub group_name: String,
+    pub group_accent: GroupAccent,
+    pub title: String,
+    pub base_octets: [u8; 3],
+    pub active_mask: [bool; 256],
+}
+
+impl WaferBlock {
+    pub fn ip_at(&self, last_octet: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(
+            self.base_octets[0],
+            self.base_octets[1],
+            self.base_octets[2],
+            last_octet,
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointCardGroup {
+    pub group_name: String,
+    pub group_accent: GroupAccent,
+    pub ips: Vec<IpAddr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledProfile {
+    pub profile_id: String,
+    pub group_meta: Vec<(String, String, GroupAccent)>,
+    pub targets: Vec<TargetEntry>,
+    pub wafers: Vec<WaferBlock>,
+    pub endpoint_groups: Vec<EndpointCardGroup>,
+    pub unresolved_specs: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostTelemetry {
+    pub ip: IpAddr,
+    pub group_name: String,
+    pub group_index: usize,
+    pub group_accent: GroupAccent,
+    pub is_explicit_endpoint: bool,
+    pub input_label: Option<String>,
+    pub sector_slot: f32,
+
+    pub status: HostStatus,
+    pub probe_method: ProbeMethod,
+    pub last_rtt_ms: Option<f32>,
+    pub min_rtt_ms: Option<f32>,
+    pub max_rtt_ms: Option<f32>,
+    pub avg_rtt_ms: Option<f32>,
+    pub jitter_ms: f32,
+    pub sent_count: u64,
+    pub recv_count: u64,
+    pub consecutive_losses: u32,
+    pub history: VecDeque<RttSample>,
+    pub last_reply_at: Option<Instant>,
+    pub last_probe_at: Option<Instant>,
+    pub ever_seen: bool,
+
+    // Enrichment fields
+    pub enriched: bool,
+    pub enriching: bool,
+    pub hostname: Option<String>,
+    pub mac: Option<String>,
+    pub vendor: Option<String>,
+    pub open_ports: Vec<u16>,
+    pub device_kind: DeviceKind,
+}
+
+impl HostTelemetry {
+    pub fn from_entry(entry: &TargetEntry) -> Self {
+        let initial_kind = if entry.is_explicit_endpoint && !is_private_ip(entry.ip) {
+            DeviceKind::Beacon
+        } else {
+            DeviceKind::Unknown
+        };
+        Self {
+            ip: entry.ip,
+            group_name: entry.group_name.clone(),
+            group_index: entry.group_index,
+            group_accent: entry.group_accent,
+            is_explicit_endpoint: entry.is_explicit_endpoint,
+            input_label: entry.input_label.clone(),
+            sector_slot: entry.sector_slot,
+            status: HostStatus::Unknown,
+            probe_method: ProbeMethod::None,
+            last_rtt_ms: None,
+            min_rtt_ms: None,
+            max_rtt_ms: None,
+            avg_rtt_ms: None,
+            jitter_ms: 0.0,
+            sent_count: 0,
+            recv_count: 0,
+            consecutive_losses: 0,
+            history: VecDeque::with_capacity(RTT_HISTORY_LEN),
+            last_reply_at: None,
+            last_probe_at: None,
+            ever_seen: false,
+            enriched: false,
+            enriching: false,
+            hostname: entry.input_label.clone(),
+            mac: None,
+            vendor: None,
+            open_ports: Vec::new(),
+            device_kind: initial_kind,
+        }
+    }
+
+    pub fn record_probe(&mut self, rtt_ms: Option<f32>, method: ProbeMethod, now: Instant) -> bool {
+        let was_ever_seen = self.ever_seen;
+        self.sent_count = self.sent_count.saturating_add(1);
+        self.last_probe_at = Some(now);
+
+        if self.history.len() == RTT_HISTORY_LEN {
+            self.history.pop_front();
+        }
+        self.history.push_back(RttSample { rtt_ms });
+
+        match rtt_ms {
+            Some(rtt) => {
+                let rtt = rtt.max(0.05);
+                if let Some(prev) = self.last_rtt_ms {
+                    // RFC 3550 EWMA jitter estimate
+                    let diff = (rtt - prev).abs();
+                    self.jitter_ms = self.jitter_ms + (diff - self.jitter_ms) / 8.0;
+                }
+                self.recv_count = self.recv_count.saturating_add(1);
+                self.consecutive_losses = 0;
+                self.last_rtt_ms = Some(rtt);
+                self.probe_method = method;
+                self.last_reply_at = Some(now);
+                self.ever_seen = true;
+
+                self.min_rtt_ms = Some(match self.min_rtt_ms {
+                    Some(m) => m.min(rtt),
+                    None => rtt,
+                });
+                self.max_rtt_ms = Some(match self.max_rtt_ms {
+                    Some(m) => m.max(rtt),
+                    None => rtt,
+                });
+
+                let mut sum = 0.0f32;
+                let mut cnt = 0u32;
+                for s in &self.history {
+                    if let Some(v) = s.rtt_ms {
+                        sum += v;
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    self.avg_rtt_ms = Some(sum / cnt as f32);
+                }
+
+                let loss = self.recent_loss_pct();
+                self.status = if loss >= 15.0 || rtt >= 180.0 {
+                    HostStatus::Degraded
+                } else {
+                    HostStatus::Alive
+                };
+            }
+            None => {
+                self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+                if self.ever_seen || self.is_explicit_endpoint {
+                    if self.consecutive_losses >= 3 {
+                        self.status = HostStatus::Down;
+                    } else if self.status == HostStatus::Alive {
+                        self.status = HostStatus::Degraded;
+                    } else if self.is_explicit_endpoint && self.recv_count == 0 {
+                        self.status = HostStatus::Down;
+                    }
+                }
+            }
+        }
+
+        !was_ever_seen && self.ever_seen
+    }
+
+    pub fn recent_loss_pct(&self) -> f32 {
+        if self.history.is_empty() {
+            return 0.0;
+        }
+        let window = self.history.iter().rev().take(20);
+        let mut total = 0usize;
+        let mut lost = 0usize;
+        for s in window {
+            total += 1;
+            if s.rtt_ms.is_none() {
+                lost += 1;
+            }
+        }
+        if total == 0 {
+            0.0
+        } else {
+            (lost as f32 / total as f32) * 100.0
+        }
+    }
+
+    pub fn display_name<'a>(&'a self, annotation: Option<&'a HostAnnotation>) -> &'a str {
+        if let Some(ann) = annotation {
+            if let Some(alias) = ann.alias.as_deref() {
+                if !alias.trim().is_empty() {
+                    return alias;
+                }
+            }
+        }
+        if let Some(host) = self.hostname.as_deref() {
+            if !host.trim().is_empty() {
+                return host;
+            }
+        }
+        if let Some(lbl) = self.input_label.as_deref() {
+            if !lbl.trim().is_empty() {
+                return lbl;
+            }
+        }
+        ""
+    }
+}
+
+pub fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EngineSnapshot {
+    pub profile_id: String,
+    pub total_targets: usize,
+    pub alive_count: usize,
+    pub degraded_count: usize,
+    pub down_count: usize,
+    pub median_rtt_ms: Option<f32>,
+    pub sweep_in_progress: bool,
+    pub sweep_progress: f32,
+    pub probes_per_sec: f32,
+    pub paused: bool,
+    pub icmp_mode_label: String,
+    pub hosts: HashMap<IpAddr, HostTelemetry>,
+    pub host_order: Vec<IpAddr>,
+    pub wafers: Vec<WaferBlock>,
+    pub endpoint_groups: Vec<EndpointCardGroup>,
+    pub group_meta: Vec<(String, String, GroupAccent)>,
+}
+
+pub fn service_name(port: u16) -> &'static str {
+    match port {
+        21 => "FTP",
+        22 => "SSH",
+        23 => "TELNET",
+        53 => "DNS",
+        80 => "HTTP",
+        139 => "SMB",
+        443 => "HTTPS",
+        445 => "SMB",
+        548 => "AFP",
+        554 => "RTSP",
+        631 => "IPP",
+        3389 => "RDP",
+        5000 => "NAS/API",
+        8080 => "HTTP-ALT",
+        8443 => "HTTPS-ALT",
+        _ => "TCP",
+    }
+}
+
+pub fn classify_device(
+    ip: IpAddr,
+    is_explicit_endpoint: bool,
+    open_ports: &[u16],
+    vendor: Option<&str>,
+    hostname: Option<&str>,
+) -> DeviceKind {
+    if is_explicit_endpoint && !is_private_ip(ip) {
+        return DeviceKind::Beacon;
+    }
+
+    let has = |p: u16| open_ports.contains(&p);
+    let vendor_l = vendor.unwrap_or("").to_ascii_lowercase();
+    let host_l = hostname.unwrap_or("").to_ascii_lowercase();
+
+    if has(631) || vendor_l.contains("brother") || vendor_l.contains("epson") || vendor_l.contains("canon") || host_l.contains("printer") {
+        return DeviceKind::Printer;
+    }
+    if has(554) || vendor_l.contains("hikvision") || vendor_l.contains("axis") || vendor_l.contains("reolink") || vendor_l.contains("ring") || host_l.contains("cam") {
+        return DeviceKind::Media;
+    }
+    if has(548) || (has(5000) && (has(445) || has(22))) || vendor_l.contains("synology") || vendor_l.contains("qnap") || host_l.contains("nas") {
+        return DeviceKind::Nas;
+    }
+    if has(3389) || (has(445) && has(139) && !has(22)) {
+        return DeviceKind::Windows;
+    }
+    let is_dot1 = matches!(ip, IpAddr::V4(v4) if v4.octets()[3] == 1 || v4.octets()[3] == 254);
+    if (is_dot1 && (has(53) || has(80) || has(443)))
+        || vendor_l.contains("ubiquiti")
+        || vendor_l.contains("mikrotik")
+        || vendor_l.contains("cisco")
+        || vendor_l.contains("netgear")
+        || vendor_l.contains("tp-link")
+        || vendor_l.contains("fortinet")
+        || vendor_l.contains("juniper")
+        || vendor_l.contains("palo alto")
+        || host_l.contains("gateway")
+        || host_l.contains("router")
+        || host_l.contains("fw")
+    {
+        return DeviceKind::Router;
+    }
+    if has(22) {
+        return DeviceKind::Server;
+    }
+    if has(443) || has(80) || has(8080) || has(8443) {
+        return DeviceKind::Web;
+    }
+    if has(445) {
+        return DeviceKind::Windows;
+    }
+    DeviceKind::Unknown
+}

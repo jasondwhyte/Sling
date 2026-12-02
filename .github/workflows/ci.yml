@@ -1,0 +1,85 @@
+name: Sling CI & Release Artifacts
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    name: Linux x86_64 (Debian/Arch Wayland)
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure Rust toolchain
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version
+          cargo --version
+
+      - name: Run unit tests
+        run: cargo test --locked || cargo test
+
+      - name: Build stripped release binary
+        run: cargo build --release
+
+      - name: Verify portability & self-test
+        shell: bash
+        run: |
+          ls -lh target/release/sling
+          ldd target/release/sling
+          ./target/release/sling --version
+          ./target/release/sling --self-test
+
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sling-linux-x86_64
+          path: target/release/sling
+
+  build-windows:
+    name: Windows x86_64
+    runs-on: [self-hosted, Windows, X64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure Rust toolchain
+        shell: pwsh
+        run: |
+          $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest -Uri https://win.rustup.rs/x86_64 -OutFile "$env:TEMP\rustup-init.exe"
+            & "$env:TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable
+          }
+          "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          rustc --version
+          cargo --version
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test
+
+      - name: Build stripped release binary
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Verify self-test
+        shell: pwsh
+        run: |
+          Get-Item target\release\sling.exe | Select-Object Name, Length
+          .\target\release\sling.exe --version
+          .\target\release\sling.exe --self-test
+
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sling-windows-x86_64
+          path: target/release/sling.exe

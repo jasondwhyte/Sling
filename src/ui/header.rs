@@ -1,0 +1,334 @@
+use crate::model::{AppConfig, EngineSnapshot, LensMode, ThemeMode};
+use crate::ui::theme::{format_rtt, mono, paint_sling_mark, sans, with_alpha, Palette};
+use eframe::egui::{self, CornerRadius, Sense, Stroke, Vec2};
+
+pub enum HeaderAction {
+    None,
+    SelectProfile(String),
+    OpenProfileModal,
+    TriggerSweep,
+    TogglePause,
+    SetLens(LensMode),
+    ToggleTheme,
+    ExportJsonFile,
+    ExportCsvFile,
+    CopyJson,
+    CopyCsv,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_top_header(
+    ctx: &egui::Context,
+    cfg: &AppConfig,
+    snap: &EngineSnapshot,
+    filter_text: &mut String,
+    focus_filter: &mut bool,
+    match_count: Option<usize>,
+    pulse_phase: f32,
+    p: &Palette,
+) -> HeaderAction {
+    let mut action = HeaderAction::None;
+
+    egui::TopBottomPanel::top("sling_header")
+        .exact_height(48.0)
+        .frame(
+            egui::Frame::new()
+                .fill(p.bg_panel)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .inner_margin(egui::Margin::symmetric(14, 0)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+
+                // 1. Sling Logo Mark + Wordmark
+                let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                paint_sling_mark(ui.painter(), mark_rect.center(), 9.0, p, pulse_phase);
+                ui.label(
+                    egui::RichText::new("SLING")
+                        .font(mono(14.0))
+                        .strong()
+                        .color(p.text_primary),
+                );
+
+                vertical_divider(ui, p);
+
+                // 2. Profile Selector + Edit button
+                let active_name = cfg
+                    .profiles
+                    .iter()
+                    .find(|pr| pr.id == cfg.active_profile_id)
+                    .map(|pr| pr.name.as_str())
+                    .unwrap_or("Profile");
+
+                egui::ComboBox::from_id_salt("sling_profile_combo")
+                    .selected_text(egui::RichText::new(active_name).font(sans(12.0)).color(p.text_primary))
+                    .width(142.0)
+                    .show_ui(ui, |ui| {
+                        for prof in &cfg.profiles {
+                            let selected = prof.id == cfg.active_profile_id;
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    egui::RichText::new(&prof.name).font(sans(12.0)),
+                                )
+                                .clicked()
+                                && !selected
+                            {
+                                action = HeaderAction::SelectProfile(prof.id.clone());
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("+ Manage Profiles & CIDRs…").clicked() {
+                            action = HeaderAction::OpenProfileModal;
+                        }
+                    });
+
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Edit").font(sans(11.5)).color(p.text_secondary))
+                            .fill(p.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, p.border)),
+                    )
+                    .on_hover_text("Edit profiles, CIDR groups, and bulk paste targets")
+                    .clicked()
+                {
+                    action = HeaderAction::OpenProfileModal;
+                }
+
+                // 3. Ctrl+K Smart Filter Bar
+                let filter_w = (ui.available_width() - 425.0).clamp(150.0, 310.0);
+                let te_id = egui::Id::new("sling_filter_input");
+                let resp = ui.add_sized(
+                    [filter_w, 27.0],
+                    egui::TextEdit::singleline(filter_text)
+                        .id(te_id)
+                        .hint_text("Ctrl+K  Filter IP, host, <10ms, port:22, loss…")
+                        .font(mono(11.0)),
+                );
+                if *focus_filter {
+                    resp.request_focus();
+                    *focus_filter = false;
+                }
+
+                if !filter_text.is_empty() {
+                    if let Some(cnt) = match_count {
+                        ui.label(egui::RichText::new(format!("{}", cnt)).font(mono(10.5)).color(p.cyan));
+                    }
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("×").font(sans(12.0))).frame(false))
+                        .on_hover_text("Clear filter")
+                        .clicked()
+                    {
+                        filter_text.clear();
+                    }
+                }
+
+                // 4. Right-aligned Lens Switcher & Pulse Controls
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // Theme toggle
+                    let theme_lbl = match cfg.theme {
+                        ThemeMode::Obsidian => "Light",
+                        ThemeMode::Daylight => "Dark",
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(theme_lbl).font(sans(11.0)).color(p.text_secondary))
+                                .fill(p.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, p.border)),
+                        )
+                        .on_hover_text("Toggle Obsidian / Daylight Theme (T)")
+                        .clicked()
+                    {
+                        action = HeaderAction::ToggleTheme;
+                    }
+
+                    // Export menu
+                    ui.menu_button(
+                        egui::RichText::new("Export").font(sans(11.0)).color(p.text_secondary),
+                        |ui| {
+                            ui.set_min_width(148.0);
+                            if ui.button("Save JSON Snapshot").clicked() {
+                                action = HeaderAction::ExportJsonFile;
+                                ui.close_menu();
+                            }
+                            if ui.button("Save CSV Snapshot").clicked() {
+                                action = HeaderAction::ExportCsvFile;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Copy JSON to Clipboard").clicked() {
+                                action = HeaderAction::CopyJson;
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy CSV to Clipboard").clicked() {
+                                action = HeaderAction::CopyCsv;
+                                ui.close_menu();
+                            }
+                        },
+                    );
+
+                    // Live / Pause button
+                    let pause_col = if snap.paused { p.amber } else { p.emerald };
+                    let pause_txt = if snap.paused { "Paused" } else { "Live" };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(format!("● {}", pause_txt))
+                                    .font(mono(10.5))
+                                    .color(pause_col),
+                            )
+                            .fill(with_alpha(pause_col, if p.dark { 24 } else { 20 }))
+                            .stroke(Stroke::new(1.0_f32, with_alpha(pause_col, 95))),
+                        )
+                        .on_hover_text("Pause / Resume Smart Pulse (Space)")
+                        .clicked()
+                    {
+                        action = HeaderAction::TogglePause;
+                    }
+
+                    // Sweep Now button with live progress indicator
+                    let sweep_txt = if snap.sweep_in_progress {
+                        format!("Sweep {:2.0}%", snap.sweep_progress * 100.0)
+                    } else {
+                        "Sweep".to_string()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(sweep_txt)
+                                    .font(mono(10.5))
+                                    .color(if snap.sweep_in_progress { p.cyan } else { p.text_primary }),
+                            )
+                            .fill(p.bg_elevated)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if snap.sweep_in_progress { p.cyan } else { p.border_strong },
+                            )),
+                        )
+                        .on_hover_text("Trigger full CIDR discovery sweep (S)")
+                        .clicked()
+                    {
+                        action = HeaderAction::TriggerSweep;
+                    }
+
+                    vertical_divider(ui, p);
+
+                    // Segmented Lens Switcher (rendered right-to-left so order reads Split | Radar | Wafers | Table)
+                    egui::Frame::new()
+                        .fill(p.bg_canvas)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(egui::Margin::same(2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (mode, label, hint) in [
+                                    (LensMode::Table, "Table", "Table Lens (4)"),
+                                    (LensMode::Wafers, "Wafers", "16x16 Subnet Wafers (3)"),
+                                    (LensMode::Radar, "Radar", "Orbital Latency Radar (2)"),
+                                    (LensMode::Split, "Split", "Split Radar + Wafers (1)"),
+                                ] {
+                                    let active = cfg.lens == mode;
+                                    let btn = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(label)
+                                                    .font(sans(11.0))
+                                                    .color(if active { p.text_primary } else { p.text_secondary }),
+                                            )
+                                            .fill(if active { p.bg_elevated } else { egui::Color32::TRANSPARENT })
+                                            .stroke(if active {
+                                                Stroke::new(1.0_f32, p.border_strong)
+                                            } else {
+                                                Stroke::NONE
+                                            })
+                                            .corner_radius(CornerRadius::same(5)),
+                                        )
+                                        .on_hover_text(hint);
+                                    if btn.clicked() && !active {
+                                        action = HeaderAction::SetLens(mode);
+                                    }
+                                }
+                            });
+                        });
+                });
+            });
+        });
+
+    action
+}
+
+pub fn render_status_footer(
+    ctx: &egui::Context,
+    snap: &EngineSnapshot,
+    config_label: &str,
+    toast: Option<&str>,
+    p: &Palette,
+) {
+    egui::TopBottomPanel::bottom("sling_footer")
+        .exact_height(24.0)
+        .frame(
+            egui::Frame::new()
+                .fill(p.bg_panel)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .inner_margin(egui::Margin::symmetric(14, 0)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+
+                ui.label(
+                    egui::RichText::new(format!("{} ONLINE", snap.alive_count))
+                        .font(mono(9.8))
+                        .color(p.emerald),
+                );
+                if snap.degraded_count > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("{} DEGRADED", snap.degraded_count))
+                            .font(mono(9.8))
+                            .color(p.amber),
+                    );
+                }
+                if snap.down_count > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("{} OFFLINE", snap.down_count))
+                            .font(mono(9.8))
+                            .color(p.crimson),
+                    );
+                }
+
+                ui.label(
+                    egui::RichText::new(format!("MEDIAN {}", format_rtt(snap.median_rtt_ms)))
+                        .font(mono(9.8))
+                        .color(p.text_secondary),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{:.0} PROBES/S", snap.probes_per_sec))
+                        .font(mono(9.8))
+                        .color(p.text_muted),
+                );
+
+                if let Some(msg) = toast {
+                    ui.label(egui::RichText::new(format!("|  {}", msg)).font(sans(10.5)).color(p.cyan));
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.label(egui::RichText::new(config_label).font(mono(9.3)).color(p.text_muted));
+                    ui.label(
+                        egui::RichText::new(&snap.icmp_mode_label)
+                            .font(mono(9.3))
+                            .color(p.text_secondary),
+                    );
+                });
+            });
+        });
+}
+
+fn vertical_divider(ui: &mut egui::Ui, p: &Palette) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
+    ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0_f32, p.border));
+}

@@ -1,0 +1,45 @@
+# Sling
+
+**Sling** is a tiny, fast, zero-root, native GPU-accelerated multi-network ping and discovery instrument for **Windows** and **Linux Debian/Arch (Wayland & X11)**.
+
+## Highlights
+
+- **Multi-Lens Precision Telemetry UI (60 fps)**
+  - **Orbital Latency Radar**: Concentric logarithmic RTT rings (`1ms` – `250ms+`), radial group sectors, smooth spring-interpolated nodes, real-time echo ripples, and jitter halos.
+  - **`16x16` Subnet Silicon Wafers**: Every `/24` CIDR rendered as a hex-addressed `0x00–0xFF` matrix glowing by live RTT temperature with echo-flash decay, paired with compact WAN Endpoint Beacon cards.
+  - **Sortable Table Lens & Contextual Sparkline Inspector**: Clicking any host opens a focused live `250ms` turbo-ping sparkline inspector with Min/Avg/Max/Jitter/Loss metrics, MAC/vendor, service pills, custom aliases, and pinning.
+  - **Obsidian & Daylight Themes**: Deep matte obsidian telemetry aesthetic with a one-click Daylight toggle (`T`).
+- **Profile-Based Multi-Subnet Monitor**
+  - Define named profiles with groups of CIDRs (`/20`–`/32`), IP ranges (`10.0.0.1-50`), single IPs with `# labels`, and hostnames.
+  - Auto-seeds an instant-alive Starter Profile (primary local LAN `/24` + Global Edge beacons) on first run, stored in a portable sidecar `sling.json`.
+- **Zero-Root Hybrid Probing + Smart Micro-Enrichment**
+  - **Windows**: Unprivileged Win32 `IcmpSendEcho` (`iphlpapi.dll`) + `GetIpNetTable` ARP.
+  - **Linux (Debian/Arch)**: Unprivileged `SOCK_DGRAM` `IPPROTO_ICMP` (with `SOCK_RAW` fallback) + `/proc/net/arp`.
+  - **Universal TCP Handshake RTT Fallback**: Detects firewalled hosts via `SYN-ACK` and `TCP-RST` timing.
+  - **Micro-Enrichment**: Async mDNS PTR (`5353`), NetBIOS Node Status (`137`), reverse DNS, embedded IEEE OUI vendor lookup, and 15 signature service ports mapped to custom GPU vector device glyphs.
+- **Smart Filter & Portable Export**
+  - `Ctrl+K` / `/` instant query bar supporting fuzzy search and predicates (`<5ms`, `>50ms`, `loss`, `alive`, `down`, `pinned`, `port:22`, `vendor:apple`, `group:lan`).
+  - Export clean JSON or CSV snapshots to disk or clipboard.
+
+## Keyboard Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+K` / `/` | Focus smart filter bar |
+| `1` `2` `3` `4` | Switch lens: Split / Radar / Wafers / Table |
+| `S` | Trigger full CIDR discovery sweep |
+| `Space` | Pause / Resume live Smart Pulse |
+| `T` | Toggle Obsidian / Daylight theme |
+| `Esc` | Close modal, clear filter, or close Host Inspector |
+
+## Build From Source
+
+```bash
+# Linux (Debian/Arch Wayland + X11)
+cargo build --release
+
+# Windows x86_64
+cargo build --release
+```
+
+Portable release binaries are written to `target/release/sling` and `target/release/sling.exe`.
