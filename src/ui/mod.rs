@@ -13,7 +13,7 @@ use crate::export::{build_csv_export, build_json_export, write_export_file};
 use crate::filter::HostFilter;
 use crate::model::{AppConfig, LensMode, ThemeMode};
 use crate::ui::header::{render_status_footer, render_top_header, HeaderAction};
-use crate::ui::inspector::{render_inspector_panel, InspectorAction};
+use crate::ui::inspector::{render_inspector_panel, AliasEditState, InspectorAction};
 use crate::ui::profile_modal::{render_profile_modal, ModalOutcome, ProfileEditorState};
 use crate::ui::radar::{render_orbital_radar, RadarViewState};
 use crate::ui::table::{render_table_lens, TableViewState};
@@ -40,6 +40,33 @@ pub struct SlingApp {
     toast: Option<(String, Instant)>,
     config_footer_label: String,
     split_ratio: f32,
+    alias_edit: AliasEditState,
+}
+
+/// Minimum width of each pane in the Split lens.
+const MIN_SPLIT_PANE_W: f32 = 280.0;
+
+/// How the Split lens divides the canvas for a given frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SplitLayout {
+    /// Canvas too narrow for two panes: render a single lens (wafers) without divider.
+    Single,
+    /// Radar pane width (`left`) and wafer pane width (`right`); `left + right == total`.
+    Split { left: f32, right: f32 },
+}
+
+/// Compute the Split lens pane widths. Never panics: falls back to `Single` when the canvas
+/// cannot fit two `MIN_SPLIT_PANE_W` panes (or the width is not a finite number).
+fn compute_split_layout(total_w: f32, ratio: f32) -> SplitLayout {
+    if !total_w.is_finite() || total_w < 2.0 * MIN_SPLIT_PANE_W {
+        return SplitLayout::Single;
+    }
+    let ratio = if ratio.is_finite() { ratio } else { 0.5 };
+    let left = (total_w * ratio).clamp(MIN_SPLIT_PANE_W, total_w - MIN_SPLIT_PANE_W);
+    SplitLayout::Split {
+        left,
+        right: total_w - left,
+    }
 }
 
 impl SlingApp {
@@ -91,11 +118,32 @@ impl SlingApp {
             toast: None,
             config_footer_label,
             split_ratio: 0.48,
+            alias_edit: AliasEditState::default(),
         }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    /// Ask the engine for a discovery sweep; the engine ignores sweeps while paused, so say so.
+    fn trigger_sweep(&mut self, paused: bool, ok_msg: &str) {
+        if paused {
+            self.show_toast("Sweep unavailable while paused (resume telemetry first)");
+        } else {
+            self.engine.send(EngineCommand::TriggerSweep);
+            self.show_toast(ok_msg.to_string());
+        }
+    }
+
+    /// Commit any pending alias edit if the selection moved away from its host, and write the
+    /// config file if an alias commit is still unsaved.
+    fn sync_alias_edit(&mut self) {
+        self.alias_edit
+            .sync_selection(self.selected_host, &mut self.cfg.annotations);
+        if self.alias_edit.take_persist_request() {
+            self.persist_config();
+        }
     }
 
     fn persist_config(&mut self) {
@@ -159,31 +207,38 @@ impl eframe::App for SlingApp {
 
         // Global keyboard shortcuts (ignored when typing into a TextEdit)
         let wants_kb = ctx.wants_keyboard_input();
+        let mut shortcut_changed_cfg = false;
+        let mut shortcut_sweep = false;
         ctx.input(|i| {
             if i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::K) {
                 self.focus_filter_next = true;
             }
             if !wants_kb && !self.profile_modal.open {
+                let lens_key = [
+                    (Key::Num1, LensMode::Split),
+                    (Key::Num2, LensMode::Radar),
+                    (Key::Num3, LensMode::Wafers),
+                    (Key::Num4, LensMode::Table),
+                ]
+                .into_iter()
+                .find(|(k, _)| i.key_pressed(*k));
                 if i.key_pressed(Key::Slash) {
                     self.focus_filter_next = true;
-                } else if i.key_pressed(Key::Num1) {
-                    self.cfg.lens = LensMode::Split;
-                } else if i.key_pressed(Key::Num2) {
-                    self.cfg.lens = LensMode::Radar;
-                } else if i.key_pressed(Key::Num3) {
-                    self.cfg.lens = LensMode::Wafers;
-                } else if i.key_pressed(Key::Num4) {
-                    self.cfg.lens = LensMode::Table;
+                } else if let Some((_, mode)) = lens_key {
+                    if self.cfg.lens != mode {
+                        self.cfg.lens = mode;
+                        shortcut_changed_cfg = true;
+                    }
                 } else if i.key_pressed(Key::Space) {
                     self.engine.send(EngineCommand::SetPaused(!snap.paused));
                 } else if i.key_pressed(Key::S) {
-                    self.engine.send(EngineCommand::TriggerSweep);
-                    self.show_toast("Triggered CIDR discovery sweep");
+                    shortcut_sweep = true;
                 } else if i.key_pressed(Key::T) {
                     self.cfg.theme = match self.cfg.theme {
                         ThemeMode::Obsidian => ThemeMode::Daylight,
                         ThemeMode::Daylight => ThemeMode::Obsidian,
                     };
+                    shortcut_changed_cfg = true;
                 }
             }
             if i.key_pressed(Key::Escape) {
@@ -196,6 +251,12 @@ impl eframe::App for SlingApp {
                 }
             }
         });
+        if shortcut_changed_cfg {
+            self.persist_config();
+        }
+        if shortcut_sweep {
+            self.trigger_sweep(snap.paused, "Triggered CIDR discovery sweep");
+        }
 
         // Parse active smart filter & count live matches
         let filter = HostFilter::parse(&self.filter_text);
@@ -230,8 +291,7 @@ impl eframe::App for SlingApp {
             HeaderAction::SelectProfile(id) => self.switch_profile(&id),
             HeaderAction::OpenProfileModal => self.profile_modal.open_from(&self.cfg),
             HeaderAction::TriggerSweep => {
-                self.engine.send(EngineCommand::TriggerSweep);
-                self.show_toast("Running full CIDR discovery sweep…");
+                self.trigger_sweep(snap.paused, "Running full CIDR discovery sweep…");
             }
             HeaderAction::TogglePause => {
                 let next = !snap.paused;
@@ -287,6 +347,8 @@ impl eframe::App for SlingApp {
         render_status_footer(ctx, &snap, &self.config_footer_label, toast_str, &p);
 
         // 3. Contextual Right-Side Host Sparkline Inspector
+        // Commit an unsaved alias edit if the selection changed (or the inspector closed).
+        self.sync_alias_edit();
         if let Some(sel_ip) = self.selected_host {
             let mut inspector_action = InspectorAction::None;
             egui::SidePanel::right("sling_inspector")
@@ -304,6 +366,7 @@ impl eframe::App for SlingApp {
                         sel_ip,
                         &snap,
                         &mut self.cfg.annotations,
+                        &mut self.alias_edit,
                         &p,
                     );
                 });
@@ -314,6 +377,9 @@ impl eframe::App for SlingApp {
                 InspectorAction::AnnotationChanged => self.persist_config(),
                 InspectorAction::CopiedToast(m) => self.show_toast(m),
             }
+            // Commits a pending alias edit if the inspector just closed, and writes the config
+            // once if an alias was committed this frame.
+            self.sync_alias_edit();
         }
 
         // Sync focused turbo ping target to engine whenever selection changes
@@ -326,16 +392,68 @@ impl eframe::App for SlingApp {
         // 4. Primary Uncluttered Canvas Stage
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.bg_canvas).inner_margin(egui::Margin::ZERO))
-            .show(ctx, |ui| match self.cfg.lens {
-                LensMode::Split => {
-                    let full = ui.available_rect_before_wrap();
-                    let radar_w = (full.width() * self.split_ratio).clamp(280.0, full.width() - 280.0);
-                    let split_x = full.left() + radar_w;
+            .show(ctx, |ui| {
+                let full = ui.available_rect_before_wrap();
+                let split_layout = compute_split_layout(full.width(), self.split_ratio);
+                // Too narrow for two panes this frame: show wafers only (cfg.lens unchanged).
+                let lens = match (self.cfg.lens, split_layout) {
+                    (LensMode::Split, SplitLayout::Single) => LensMode::Wafers,
+                    (mode, _) => mode,
+                };
+                match lens {
+                    LensMode::Split => {
+                        let SplitLayout::Split { left: radar_w, .. } = split_layout else {
+                            return;
+                        };
+                        let split_x = full.left() + radar_w;
 
-                    let left_rect = egui::Rect::from_min_max(full.left_top(), egui::Pos2::new(split_x, full.bottom()));
-                    let right_rect = egui::Rect::from_min_max(egui::Pos2::new(split_x + 1.0, full.top()), full.right_bottom());
+                        let left_rect = egui::Rect::from_min_max(full.left_top(), egui::Pos2::new(split_x, full.bottom()));
+                        let right_rect = egui::Rect::from_min_max(egui::Pos2::new(split_x + 1.0, full.top()), full.right_bottom());
 
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                            render_orbital_radar(
+                                ui,
+                                &snap,
+                                &self.cfg.annotations,
+                                &filter,
+                                &mut self.selected_host,
+                                &mut self.radar_state,
+                                &p,
+                                dt,
+                            );
+                        });
+
+                        // Hairline vertical split divider with subtle drag handle
+                        let div_rect = egui::Rect::from_center_size(
+                            egui::Pos2::new(split_x, full.center().y),
+                            egui::Vec2::new(7.0, full.height()),
+                        );
+                        let div_resp = ui.interact(div_rect, ui.id().with("split_div"), egui::Sense::drag());
+                        if div_resp.hovered() || div_resp.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        if div_resp.dragged() && full.width() > 560.0 {
+                            self.split_ratio = ((self.split_ratio * full.width() + div_resp.drag_delta().x)
+                                / full.width())
+                            .clamp(0.28, 0.72);
+                        }
+                        ui.painter().line_segment(
+                            [egui::Pos2::new(split_x, full.top()), egui::Pos2::new(split_x, full.bottom())],
+                            Stroke::new(1.0_f32, if div_resp.hovered() || div_resp.dragged() { p.accent } else { p.border }),
+                        );
+
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                            render_wafer_deck(
+                                ui,
+                                &snap,
+                                &self.cfg.annotations,
+                                &filter,
+                                &mut self.selected_host,
+                                &p,
+                            );
+                        });
+                    }
+                    LensMode::Radar => {
                         render_orbital_radar(
                             ui,
                             &snap,
@@ -346,28 +464,8 @@ impl eframe::App for SlingApp {
                             &p,
                             dt,
                         );
-                    });
-
-                    // Hairline vertical split divider with subtle drag handle
-                    let div_rect = egui::Rect::from_center_size(
-                        egui::Pos2::new(split_x, full.center().y),
-                        egui::Vec2::new(7.0, full.height()),
-                    );
-                    let div_resp = ui.interact(div_rect, ui.id().with("split_div"), egui::Sense::drag());
-                    if div_resp.hovered() || div_resp.dragged() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     }
-                    if div_resp.dragged() && full.width() > 560.0 {
-                        self.split_ratio = ((self.split_ratio * full.width() + div_resp.drag_delta().x)
-                            / full.width())
-                        .clamp(0.28, 0.72);
-                    }
-                    ui.painter().line_segment(
-                        [egui::Pos2::new(split_x, full.top()), egui::Pos2::new(split_x, full.bottom())],
-                        Stroke::new(1.0_f32, if div_resp.hovered() || div_resp.dragged() { p.accent } else { p.border }),
-                    );
-
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                    LensMode::Wafers => {
                         render_wafer_deck(
                             ui,
                             &snap,
@@ -376,40 +474,18 @@ impl eframe::App for SlingApp {
                             &mut self.selected_host,
                             &p,
                         );
-                    });
-                }
-                LensMode::Radar => {
-                    render_orbital_radar(
-                        ui,
-                        &snap,
-                        &self.cfg.annotations,
-                        &filter,
-                        &mut self.selected_host,
-                        &mut self.radar_state,
-                        &p,
-                        dt,
-                    );
-                }
-                LensMode::Wafers => {
-                    render_wafer_deck(
-                        ui,
-                        &snap,
-                        &self.cfg.annotations,
-                        &filter,
-                        &mut self.selected_host,
-                        &p,
-                    );
-                }
-                LensMode::Table => {
-                    render_table_lens(
-                        ui,
-                        &snap,
-                        &self.cfg.annotations,
-                        &filter,
-                        &mut self.selected_host,
-                        &mut self.table_state,
-                        &p,
-                    );
+                    }
+                    LensMode::Table => {
+                        render_table_lens(
+                            ui,
+                            &snap,
+                            &self.cfg.annotations,
+                            &filter,
+                            &mut self.selected_host,
+                            &mut self.table_state,
+                            &p,
+                        );
+                    }
                 }
             });
 
@@ -429,5 +505,63 @@ impl eframe::App for SlingApp {
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Don't lose an alias that was being typed when the window closed.
+        if self.alias_edit.commit(&mut self.cfg.annotations) {
+            self.alias_edit.take_persist_request();
+            self.persist_config();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_layout_too_narrow_is_single_pane() {
+        assert_eq!(compute_split_layout(400.0, 0.48), SplitLayout::Single);
+        assert_eq!(compute_split_layout(524.0, 0.48), SplitLayout::Single);
+        assert_eq!(compute_split_layout(559.9, 0.48), SplitLayout::Single);
+        assert_eq!(compute_split_layout(0.0, 0.48), SplitLayout::Single);
+        assert_eq!(compute_split_layout(f32::NAN, 0.48), SplitLayout::Single);
+    }
+
+    #[test]
+    fn split_layout_exact_minimum_gives_two_min_panes() {
+        assert_eq!(
+            compute_split_layout(560.0, 0.48),
+            SplitLayout::Split {
+                left: 280.0,
+                right: 280.0
+            }
+        );
+    }
+
+    #[test]
+    fn split_layout_wide_canvas_follows_ratio_and_clamps() {
+        let SplitLayout::Split { left, right } = compute_split_layout(1200.0, 0.48) else {
+            panic!("1200px canvas should split");
+        };
+        assert!((left - 576.0).abs() < 0.01, "left = {left}");
+        assert!((right - 624.0).abs() < 0.01, "right = {right}");
+        assert!((left + right - 1200.0).abs() < 0.01);
+        // Extreme ratios still respect the minimum pane width on both sides.
+        assert_eq!(
+            compute_split_layout(1200.0, 0.01),
+            SplitLayout::Split {
+                left: 280.0,
+                right: 920.0
+            }
+        );
+        assert_eq!(
+            compute_split_layout(1200.0, 0.99),
+            SplitLayout::Split {
+                left: 920.0,
+                right: 280.0
+            }
+        );
     }
 }
