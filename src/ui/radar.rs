@@ -338,6 +338,20 @@ pub fn render_orbital_radar(
     }
 }
 
+/// Top-left corner of the hover HUD card: right of the anchor (flipped left near the right
+/// edge), vertically centred on it and kept 8px inside `bounds`. If `bounds` is shorter than
+/// the card, the card is pinned to the top margin instead of panicking in `clamp`.
+fn hud_origin(bounds: Rect, anchor: Pos2, w: f32, h: f32) -> Pos2 {
+    let mut x = anchor.x + 14.0;
+    if x + w > bounds.right() - 8.0 {
+        x = anchor.x - w - 14.0;
+    }
+    let min_y = bounds.top() + 8.0;
+    let max_y = (bounds.bottom() - h - 8.0).max(min_y);
+    let y = (anchor.y - h * 0.5).max(min_y).min(max_y);
+    Pos2::new(x, y)
+}
+
 fn paint_hover_hud(
     painter: &egui::Painter,
     bounds: Rect,
@@ -350,14 +364,7 @@ fn paint_hover_hud(
     let has_services = !host.open_ports.is_empty();
     let h = if has_services { 96.0 } else { 78.0 };
 
-    let mut x = anchor.x + 14.0;
-    let mut y = anchor.y - h * 0.5;
-    if x + w > bounds.right() - 8.0 {
-        x = anchor.x - w - 14.0;
-    }
-    y = y.clamp(bounds.top() + 8.0, bounds.bottom() - h - 8.0);
-
-    let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+    let card = Rect::from_min_size(hud_origin(bounds, anchor, w, h), Vec2::new(w, h));
     let bg = if p.dark {
         Color32::from_rgba_unmultiplied(12, 16, 24, 240)
     } else {
@@ -427,5 +434,35 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_origin_centres_on_anchor_and_flips_near_right_edge() {
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 600.0));
+        let o = hud_origin(bounds, Pos2::new(100.0, 300.0), 228.0, 78.0);
+        assert_eq!(o, Pos2::new(114.0, 261.0));
+        let o = hud_origin(bounds, Pos2::new(700.0, 300.0), 228.0, 78.0);
+        assert_eq!(o.x, 700.0 - 228.0 - 14.0);
+    }
+
+    #[test]
+    fn hud_origin_stays_inside_vertical_bounds() {
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 50.0), Pos2::new(800.0, 600.0));
+        assert_eq!(hud_origin(bounds, Pos2::new(100.0, 52.0), 228.0, 96.0).y, 58.0);
+        assert_eq!(hud_origin(bounds, Pos2::new(100.0, 598.0), 228.0, 96.0).y, 600.0 - 96.0 - 8.0);
+    }
+
+    #[test]
+    fn hud_origin_does_not_panic_when_bounds_shorter_than_card() {
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 100.0), Pos2::new(800.0, 160.0));
+        let o = hud_origin(bounds, Pos2::new(100.0, 130.0), 228.0, 96.0);
+        assert_eq!(o.y, 108.0);
+        let zero = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(0.0, 0.0));
+        let _ = hud_origin(zero, Pos2::new(0.0, 0.0), 228.0, 96.0);
     }
 }

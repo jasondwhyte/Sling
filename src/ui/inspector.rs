@@ -10,8 +10,102 @@ use std::net::IpAddr;
 pub enum InspectorAction {
     None,
     Close,
+    /// The pin toggle changed; persist immediately.
     AnnotationChanged,
     CopiedToast(String),
+}
+
+/// Normalize a raw alias edit buffer into the value stored in the annotation map.
+pub fn normalize_alias(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Write an alias into the annotation map without creating empty entries needlessly.
+fn store_alias(annotations: &mut HashMap<String, HostAnnotation>, key: &str, alias: Option<String>) {
+    match annotations.get_mut(key) {
+        Some(entry) => entry.alias = alias,
+        None => {
+            if let Some(a) = alias {
+                annotations.insert(
+                    key.to_string(),
+                    HostAnnotation {
+                        alias: Some(a),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Persistent edit buffer for the inspector's alias field. It lives across frames (owned by
+/// `SlingApp`) so spaces typed by the user survive while editing; the trimmed value is
+/// written to the annotation map on every change but persisted to disk only on commit.
+#[derive(Default)]
+pub struct AliasEditState {
+    /// Host whose alias the buffer currently holds.
+    ip: Option<IpAddr>,
+    buf: String,
+    /// The buffer was edited since it was last seeded or committed.
+    dirty: bool,
+    /// A commit happened and the config file has not been written since.
+    persist_pending: bool,
+}
+
+impl AliasEditState {
+    /// Re-target the buffer at `selected` (re-seeding it from the stored annotation). If the
+    /// selection changed while an edit was pending, that edit is committed first.
+    pub fn sync_selection(
+        &mut self,
+        selected: Option<IpAddr>,
+        annotations: &mut HashMap<String, HostAnnotation>,
+    ) {
+        if self.ip == selected {
+            return;
+        }
+        self.commit(annotations);
+        self.ip = selected;
+        self.buf = selected
+            .and_then(|ip| annotations.get(&ip.to_string()))
+            .and_then(|a| a.alias.clone())
+            .unwrap_or_default();
+        self.dirty = false;
+    }
+
+    /// Record an edit of the buffer: mark dirty and mirror the trimmed value in memory.
+    fn edited(&mut self, annotations: &mut HashMap<String, HostAnnotation>) {
+        self.dirty = true;
+        if let Some(ip) = self.ip {
+            store_alias(annotations, &ip.to_string(), normalize_alias(&self.buf));
+        }
+    }
+
+    /// Commit a pending edit: store the trimmed alias, normalize the buffer and request a
+    /// config write. Returns true if there was something to commit.
+    pub fn commit(&mut self, annotations: &mut HashMap<String, HostAnnotation>) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        self.dirty = false;
+        let Some(ip) = self.ip else {
+            return false;
+        };
+        let alias = normalize_alias(&self.buf);
+        self.buf = alias.clone().unwrap_or_default();
+        store_alias(annotations, &ip.to_string(), alias);
+        self.persist_pending = true;
+        true
+    }
+
+    /// Returns true (once) if a committed alias still needs to be written to the config file.
+    pub fn take_persist_request(&mut self) -> bool {
+        std::mem::take(&mut self.persist_pending)
+    }
 }
 
 pub fn render_inspector_panel(
@@ -19,6 +113,7 @@ pub fn render_inspector_panel(
     ip: IpAddr,
     snap: &EngineSnapshot,
     annotations: &mut HashMap<String, HostAnnotation>,
+    alias_edit: &mut AliasEditState,
     p: &Palette,
 ) -> InspectorAction {
     let mut action = InspectorAction::None;
@@ -105,22 +200,19 @@ pub fn render_inspector_panel(
 
             ui.add_space(10.0);
 
-            // Inline custom alias input
-            let mut alias_buf = annotations
-                .get(&key)
-                .and_then(|a| a.alias.clone())
-                .unwrap_or_default();
+            // Inline custom alias input: persistent buffer, written to disk on Enter / focus loss
+            alias_edit.sync_selection(Some(ip), annotations);
             let resp = ui.add_sized(
                 [ui.available_width(), 26.0],
-                egui::TextEdit::singleline(&mut alias_buf)
+                egui::TextEdit::singleline(&mut alias_edit.buf)
                     .hint_text("Add custom nickname / alias...")
                     .font(sans(11.5)),
             );
             if resp.changed() {
-                let entry = annotations.entry(key.clone()).or_default();
-                let trimmed = alias_buf.trim().to_string();
-                entry.alias = if trimmed.is_empty() { None } else { Some(trimmed) };
-                action = InspectorAction::AnnotationChanged;
+                alias_edit.edited(annotations);
+            }
+            if resp.lost_focus() {
+                alias_edit.commit(annotations);
             }
 
             ui.add_space(12.0);
@@ -495,4 +587,81 @@ fn paint_curve_segment(painter: &egui::Painter, pts: &[Pos2], baseline_y: f32, c
         painter.add(egui::Shape::convex_polygon(poly, fill, Stroke::NONE));
     }
     painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(1.75_f32, col)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn normalize_alias_trims_and_empties_to_none() {
+        assert_eq!(normalize_alias("  "), None);
+        assert_eq!(normalize_alias(""), None);
+        assert_eq!(normalize_alias(" core switch "), Some("core switch".to_string()));
+    }
+
+    #[test]
+    fn alias_buffer_keeps_spaces_until_commit() {
+        let mut ann = HashMap::new();
+        let mut st = AliasEditState::default();
+        st.sync_selection(Some(ip("10.0.0.1")), &mut ann);
+        st.buf = "core ".to_string();
+        st.edited(&mut ann);
+        // Buffer keeps the trailing space; in-memory value is trimmed; nothing persisted yet.
+        assert_eq!(st.buf, "core ");
+        assert_eq!(ann["10.0.0.1"].alias.as_deref(), Some("core"));
+        assert!(!st.take_persist_request());
+        st.buf = "core switch ".to_string();
+        st.edited(&mut ann);
+        assert!(st.commit(&mut ann));
+        assert_eq!(st.buf, "core switch");
+        assert_eq!(ann["10.0.0.1"].alias.as_deref(), Some("core switch"));
+        assert!(st.take_persist_request());
+        assert!(!st.take_persist_request());
+        // Committing again without edits does nothing.
+        assert!(!st.commit(&mut ann));
+    }
+
+    #[test]
+    fn alias_selection_change_commits_pending_edit_and_reseeds() {
+        let mut ann = HashMap::new();
+        ann.insert(
+            "10.0.0.2".to_string(),
+            HostAnnotation {
+                alias: Some("printer".into()),
+                pinned: true,
+            },
+        );
+        let mut st = AliasEditState::default();
+        st.sync_selection(Some(ip("10.0.0.1")), &mut ann);
+        assert_eq!(st.buf, "");
+        st.buf = "nas box  ".to_string();
+        st.edited(&mut ann);
+        st.sync_selection(Some(ip("10.0.0.2")), &mut ann);
+        assert_eq!(ann["10.0.0.1"].alias.as_deref(), Some("nas box"));
+        assert!(st.take_persist_request());
+        assert_eq!(st.buf, "printer");
+        // Clearing the alias keeps the pin and stores None; closing the inspector commits.
+        st.buf = "   ".to_string();
+        st.edited(&mut ann);
+        st.sync_selection(None, &mut ann);
+        assert_eq!(ann["10.0.0.2"].alias, None);
+        assert!(ann["10.0.0.2"].pinned);
+        assert!(st.take_persist_request());
+    }
+
+    #[test]
+    fn alias_empty_edit_does_not_create_entry() {
+        let mut ann = HashMap::new();
+        let mut st = AliasEditState::default();
+        st.sync_selection(Some(ip("10.0.0.3")), &mut ann);
+        st.buf = " ".to_string();
+        st.edited(&mut ann);
+        st.commit(&mut ann);
+        assert!(ann.is_empty());
+    }
 }
