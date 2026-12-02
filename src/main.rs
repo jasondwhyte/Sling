@@ -91,7 +91,10 @@ fn main() -> eframe::Result<()> {
     }
 
     let storage = resolve_config_storage(cli_config_path.as_deref());
-    let (mut cfg, _created) = load_or_create_config(&storage);
+    let (mut cfg, _created, config_warning) = load_or_create_config(&storage);
+    if let Some(warning) = &config_warning {
+        eprintln!("sling: {}", warning);
+    }
     if let Some(t) = cli_theme_override {
         cfg.theme = t;
     }

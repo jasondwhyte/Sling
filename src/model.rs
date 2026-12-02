@@ -5,37 +5,28 @@ use std::time::Instant;
 
 pub const RTT_HISTORY_LEN: usize = 96;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LensMode {
+    #[default]
     Split,
     Radar,
     Wafers,
     Table,
 }
 
-impl Default for LensMode {
-    fn default() -> Self {
-        Self::Split
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
+    #[default]
     Obsidian,
     Daylight,
 }
 
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Obsidian
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupAccent {
+    #[default]
     Cyan,
     Emerald,
     Violet,
@@ -63,12 +54,6 @@ impl GroupAccent {
             GroupAccent::Rose => [244, 63, 94],
             GroupAccent::Blue => [59, 130, 246],
         }
-    }
-}
-
-impl Default for GroupAccent {
-    fn default() -> Self {
-        Self::Cyan
     }
 }
 
@@ -337,7 +322,9 @@ impl HostTelemetry {
             ever_seen: false,
             enriched: false,
             enriching: false,
-            hostname: entry.input_label.clone(),
+            // Only discovered names (mDNS, NetBIOS, reverse DNS) belong here; the user's
+            // label stays in `input_label` so it is never mistaken for a discovered name.
+            hostname: None,
             mac: None,
             vendor: None,
             open_ports: Vec::new(),
@@ -435,25 +422,14 @@ impl HostTelemetry {
         }
     }
 
+    /// Best human-facing name: user alias, then the label typed with the target,
+    /// then a discovered hostname. User-supplied names always win over the network.
     pub fn display_name<'a>(&'a self, annotation: Option<&'a HostAnnotation>) -> &'a str {
-        if let Some(ann) = annotation {
-            if let Some(alias) = ann.alias.as_deref() {
-                if !alias.trim().is_empty() {
-                    return alias;
-                }
-            }
-        }
-        if let Some(host) = self.hostname.as_deref() {
-            if !host.trim().is_empty() {
-                return host;
-            }
-        }
-        if let Some(lbl) = self.input_label.as_deref() {
-            if !lbl.trim().is_empty() {
-                return lbl;
-            }
-        }
-        ""
+        let non_blank = |s: Option<&'a str>| s.filter(|v| !v.trim().is_empty());
+        non_blank(annotation.and_then(|a| a.alias.as_deref()))
+            .or_else(|| non_blank(self.input_label.as_deref()))
+            .or_else(|| non_blank(self.hostname.as_deref()))
+            .unwrap_or("")
     }
 }
 
@@ -560,4 +536,117 @@ pub fn classify_device(
         return DeviceKind::Windows;
     }
     DeviceKind::Unknown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(ip: [u8; 4], explicit: bool, label: Option<&str>) -> TargetEntry {
+        TargetEntry {
+            ip: IpAddr::V4(Ipv4Addr::from(ip)),
+            group_name: "G".into(),
+            group_index: 0,
+            group_accent: GroupAccent::Cyan,
+            is_explicit_endpoint: explicit,
+            input_label: label.map(str::to_string),
+            sector_slot: 0.5,
+        }
+    }
+
+    #[test]
+    fn from_entry_does_not_seed_hostname_from_label() {
+        let h = HostTelemetry::from_entry(&entry([1, 1, 1, 1], true, Some("Cloudflare")));
+        assert_eq!(h.hostname, None);
+        assert_eq!(h.input_label.as_deref(), Some("Cloudflare"));
+        assert_eq!(h.display_name(None), "Cloudflare");
+    }
+
+    #[test]
+    fn display_name_prefers_alias_then_label_then_hostname() {
+        let mut h = HostTelemetry::from_entry(&entry([1, 1, 1, 1], true, Some("Cloudflare")));
+        h.hostname = Some("one.one.one.one".into());
+        let alias = HostAnnotation {
+            alias: Some("My DNS".into()),
+            pinned: false,
+        };
+        let blank_alias = HostAnnotation {
+            alias: Some("   ".into()),
+            pinned: true,
+        };
+
+        assert_eq!(h.display_name(Some(&alias)), "My DNS");
+        assert_eq!(h.display_name(Some(&blank_alias)), "Cloudflare");
+        assert_eq!(h.display_name(None), "Cloudflare");
+
+        h.input_label = None;
+        assert_eq!(h.display_name(None), "one.one.one.one");
+        h.input_label = Some(" ".into());
+        assert_eq!(h.display_name(None), "one.one.one.one");
+
+        h.hostname = None;
+        assert_eq!(h.display_name(None), "");
+    }
+
+    #[test]
+    fn record_probe_status_transitions() {
+        let now = Instant::now();
+        let mut h = HostTelemetry::from_entry(&entry([192, 168, 1, 10], false, None));
+        assert_eq!(h.status, HostStatus::Unknown);
+
+        // Fill the 20-sample loss window with replies so it is clean.
+        assert!(h.record_probe(Some(5.0), ProbeMethod::Icmp, now), "first reply is a discovery");
+        for _ in 0..19 {
+            assert!(!h.record_probe(Some(5.0), ProbeMethod::Icmp, now));
+        }
+        assert_eq!(h.status, HostStatus::Alive);
+
+        h.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Degraded);
+        h.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Degraded);
+        h.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Down);
+        assert_eq!(h.consecutive_losses, 3);
+
+        // A reply makes the host reachable again; with 3/20 recent losses (15%) it is
+        // still reported as Degraded until the loss window clears.
+        h.record_probe(Some(5.0), ProbeMethod::Icmp, now);
+        assert!(h.status.is_reachable());
+        assert_eq!(h.consecutive_losses, 0);
+        assert_eq!(h.status, HostStatus::Degraded);
+        for _ in 0..19 {
+            h.record_probe(Some(5.0), ProbeMethod::Icmp, now);
+        }
+        assert_eq!(h.status, HostStatus::Alive);
+        assert_eq!(h.sent_count, 43);
+        assert_eq!(h.recv_count, 40);
+    }
+
+    #[test]
+    fn record_probe_reply_after_single_loss_is_alive() {
+        let now = Instant::now();
+        let mut h = HostTelemetry::from_entry(&entry([192, 168, 1, 11], false, None));
+        for _ in 0..20 {
+            h.record_probe(Some(5.0), ProbeMethod::Icmp, now);
+        }
+        h.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Degraded);
+        h.record_probe(Some(5.0), ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Alive);
+    }
+
+    #[test]
+    fn explicit_endpoint_never_replied_goes_down_on_first_loss() {
+        let now = Instant::now();
+        let mut h = HostTelemetry::from_entry(&entry([8, 8, 8, 8], true, Some("Google")));
+        h.record_probe(None, ProbeMethod::None, now);
+        assert_eq!(h.status, HostStatus::Down);
+        assert!(!h.ever_seen);
+
+        // A swept (non-explicit) host that was never seen stays Unknown on loss.
+        let mut swept = HostTelemetry::from_entry(&entry([192, 168, 1, 12], false, None));
+        swept.record_probe(None, ProbeMethod::None, now);
+        assert_eq!(swept.status, HostStatus::Unknown);
+    }
 }
