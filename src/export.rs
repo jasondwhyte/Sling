@@ -2,6 +2,7 @@ use crate::model::{service_name, EngineSnapshot, HostAnnotation, HostTelemetry};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,12 +48,11 @@ struct ExportReport {
 
 fn row_for_host(
     h: &HostTelemetry,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
 ) -> ExportHostRow {
-    let key = h.ip.to_string();
-    let ann = annotations.get(&key);
+    let ann = annotations.get(&h.ip);
     ExportHostRow {
-        ip: key,
+        ip: h.ip.to_string(),
         group: h.group_name.clone(),
         status: h.status.label().to_string(),
         probe: h.probe_method.badge().to_string(),
@@ -82,7 +82,7 @@ fn row_for_host(
 
 fn collect_rows(
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     only_seen_or_explicit: bool,
 ) -> Vec<ExportHostRow> {
     snap.host_order
@@ -106,7 +106,7 @@ fn unix_secs() -> u64 {
 
 pub fn build_json_export(
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     only_seen_or_explicit: bool,
 ) -> Result<String, String> {
     let report = ExportReport {
@@ -126,7 +126,7 @@ pub fn build_json_export(
 
 pub fn build_csv_export(
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     only_seen_or_explicit: bool,
 ) -> String {
     let rows = collect_rows(snap, annotations, only_seen_or_explicit);
@@ -173,8 +173,8 @@ pub fn build_csv_export(
 
 pub fn build_single_host_json(
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
-    ip: std::net::IpAddr,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
+    ip: IpAddr,
 ) -> String {
     match snap.hosts.get(&ip) {
         Some(h) => serde_json::to_string_pretty(&row_for_host(h, annotations))
@@ -292,7 +292,7 @@ mod tests {
         let (snap, a, _b) = snapshot_with_hosts();
         let mut annotations = HashMap::new();
         annotations.insert(
-            a.to_string(),
+            a,
             HostAnnotation {
                 alias: Some("edge-1".into()),
                 pinned: true,

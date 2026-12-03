@@ -11,7 +11,7 @@ use std::time::Instant;
 pub fn render_wafer_deck(
     ui: &mut egui::Ui,
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     filter: &HostFilter,
     selected_host: &mut Option<IpAddr>,
     p: &Palette,
@@ -86,7 +86,7 @@ fn render_endpoint_group_card(
     ui: &mut egui::Ui,
     eg: &EndpointCardGroup,
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     filter: &HostFilter,
     filter_active: bool,
     selected_host: &mut Option<IpAddr>,
@@ -144,7 +144,7 @@ fn render_endpoint_group_card(
                         let Some(host) = snap.hosts.get(&ip) else {
                             continue;
                         };
-                        let ann = annotations.get(&ip.to_string());
+                        let ann = annotations.get(&ip);
                         let matches = filter.matches(host, ann);
                         let is_selected = *selected_host == Some(ip);
 
@@ -229,7 +229,7 @@ fn render_single_wafer_card(
     wafer: &WaferBlock,
     card_w: f32,
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     filter: &HostFilter,
     filter_active: bool,
     selected_host: &mut Option<IpAddr>,
@@ -365,7 +365,7 @@ fn render_single_wafer_card(
                 }
 
                 let is_selected = *selected_host == Some(ip);
-                let ann = annotations.get(&ip.to_string());
+                let ann = annotations.get(&ip);
                 let is_pinned = ann.map(|a| a.pinned).unwrap_or(false);
 
                 let (fill, glow_flash) = if let Some(host) = snap.hosts.get(&ip) {
@@ -443,7 +443,7 @@ fn render_single_wafer_card(
             if let Some((oct, _)) = hovered_cell {
                 let ip = wafer.ip_at(oct);
                 if let Some(h) = snap.hosts.get(&ip) {
-                    let ann = annotations.get(&ip.to_string());
+                    let ann = annotations.get(&ip);
                     let nm = h.display_name(ann);
                     let extra = if !nm.is_empty() {
                         format!("  {}", truncate(nm, 16))

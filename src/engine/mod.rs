@@ -39,12 +39,20 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    pub fn spawn(initial: CompiledProfile, live_interval_ms: u64, background_sweep_secs: u64) -> Self {
+    /// Start the coordinator thread. `service_scan` controls whether enrichment probes
+    /// signature TCP ports (see `AppConfig::service_scan`).
+    pub fn spawn(
+        initial: CompiledProfile,
+        live_interval_ms: u64,
+        background_sweep_secs: u64,
+        service_scan: bool,
+    ) -> Self {
         let live_interval_ms = effective_live_interval_ms(live_interval_ms);
         let (tx, rx) = mpsc::channel::<EngineCommand>();
         let alive = Arc::new(AtomicBool::new(true));
         let mut initial_snap = build_snapshot_from_compiled(&initial);
         initial_snap.icmp_mode_label = icmp_mode_label();
+        initial_snap.service_scan = service_scan;
         let snapshot = Arc::new(RwLock::new(initial_snap));
 
         let snap_clone = Arc::clone(&snapshot);
@@ -60,6 +68,7 @@ impl EngineHandle {
                     initial,
                     live_interval_ms,
                     background_sweep_secs,
+                    service_scan,
                 );
             })
             .expect("failed to spawn coordinator thread");
@@ -115,6 +124,7 @@ fn build_snapshot_from_compiled(compiled: &CompiledProfile) -> EngineSnapshot {
         wafers: compiled.wafers.clone(),
         endpoint_groups: compiled.endpoint_groups.clone(),
         group_meta: compiled.group_meta.clone(),
+        service_scan: true, // set from the engine config by the caller
     }
 }
 
@@ -564,6 +574,7 @@ fn run_coordinator(
     initial: CompiledProfile,
     live_interval_ms: u64,
     background_sweep_secs: u64,
+    service_scan: bool,
 ) {
     let generation = Arc::new(AtomicU64::new(1));
     let probe_queue = Arc::new(WorkQueue::<ProbeJob>::new());
@@ -655,6 +666,7 @@ fn run_coordinator(
                         job.is_explicit,
                         job.existing_label.as_deref(),
                         &table,
+                        service_scan,
                     );
                     let _ = etx.send((job.generation, res));
                 }
@@ -691,6 +703,7 @@ fn run_coordinator(
                     sweep.cancel();
                     let mut new_snap = build_snapshot_from_compiled(&compiled);
                     new_snap.paused = paused;
+                    new_snap.service_scan = service_scan;
                     if let Ok(mut guard) = snapshot.write() {
                         *guard = new_snap;
                     }

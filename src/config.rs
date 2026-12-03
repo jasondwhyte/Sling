@@ -115,6 +115,7 @@ pub fn build_starter_config() -> AppConfig {
         background_sweep_secs: 45,
         profiles: vec![starter_profile, multi_vlan_template],
         annotations: HashMap::new(),
+        service_scan: true,
     }
 }
 
@@ -186,24 +187,48 @@ fn fallback_os_config_path() -> PathBuf {
     PathBuf::from("sling.json")
 }
 
+/// Result of [`load_or_create_config`].
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    /// The config is the built-in starter config rather than one loaded from disk.
+    /// (Not used by the GUI today; kept for callers and tests.)
+    #[allow(dead_code)]
+    pub created_starter: bool,
+    /// Human-readable message when an existing file could not be used (unreadable,
+    /// unparsable, or written by a newer Sling) or the starter config could not be written.
+    pub warning: Option<String>,
+    /// The existing file could not be parsed *and* could not be backed up, so it was left
+    /// untouched. Writing the config would destroy it; callers must not save in this state.
+    pub saving_blocked: bool,
+}
+
 /// Load the config at `storage.path`, creating a starter config when none exists.
 ///
-/// Returns `(config, created_starter, warning)`:
-/// - `created_starter` is true when the returned config is the built-in starter
-///   config rather than one loaded from disk.
-/// - `warning` is a human-readable message when an existing file could not be
-///   used (unreadable, unparsable, or written by a newer Sling). In that case the
-///   original file is moved/copied to `<name>.bak-<unix secs>` before anything is
-///   written; if no backup can be made the original is left untouched and the
-///   starter config is returned in memory only.
-pub fn load_or_create_config(storage: &ConfigStorage) -> (AppConfig, bool, Option<String>) {
+/// When an existing file cannot be used, the original is moved/copied to
+/// `<name>.bak-<unix secs>` before anything is written; if no backup can be made the
+/// original is left untouched, the starter config is returned in memory only and
+/// `saving_blocked` is set.
+pub fn load_or_create_config(storage: &ConfigStorage) -> LoadedConfig {
+    load_or_create_config_with(storage, backup_existing_file)
+}
+
+fn load_or_create_config_with(
+    storage: &ConfigStorage,
+    backup: impl Fn(&Path) -> Result<PathBuf, String>,
+) -> LoadedConfig {
     let path = &storage.path;
     if !path.exists() {
         let cfg = build_starter_config();
         let warning = save_config(storage, &cfg)
             .err()
             .map(|e| format!("Could not write starter config to {}: {}", path.display(), e));
-        return (cfg, true, warning);
+        return LoadedConfig {
+            config: cfg,
+            created_starter: true,
+            warning,
+            saving_blocked: false,
+        };
     }
 
     let problem = match fs::read_to_string(path) {
@@ -216,14 +241,20 @@ pub fn load_or_create_config(storage: &ConfigStorage) -> (AppConfig, bool, Optio
                 if !cfg.profiles.iter().any(|p| p.id == cfg.active_profile_id) {
                     cfg.active_profile_id = cfg.profiles[0].id.clone();
                 }
-                return (cfg, false, None);
+                return LoadedConfig {
+                    config: cfg,
+                    created_starter: false,
+                    warning: None,
+                    saving_blocked: false,
+                };
             }
             Err(reason) => reason,
         },
     };
 
     let cfg = build_starter_config();
-    let warning = match backup_existing_file(path) {
+    let mut saving_blocked = false;
+    let warning = match backup(path) {
         Ok(backup) => match save_config(storage, &cfg) {
             Ok(()) => format!(
                 "Config {} {}. It was backed up to {} and a fresh starter config was created.",
@@ -239,15 +270,23 @@ pub fn load_or_create_config(storage: &ConfigStorage) -> (AppConfig, bool, Optio
                 e
             ),
         },
-        Err(e) => format!(
-            "Config {} {}, and it could not be backed up ({}). The file was left untouched; \
-             a starter config is in use for this session only.",
-            path.display(),
-            problem,
-            e
-        ),
+        Err(e) => {
+            saving_blocked = true;
+            format!(
+                "Config {} {}, and it could not be backed up ({}). The file was left untouched; \
+                 a starter config is in use for this session only.",
+                path.display(),
+                problem,
+                e
+            )
+        }
     };
-    (cfg, true, Some(warning))
+    LoadedConfig {
+        config: cfg,
+        created_starter: true,
+        warning: Some(warning),
+        saving_blocked,
+    }
 }
 
 /// Parse config JSON, rejecting files written by a newer schema version.
@@ -374,12 +413,13 @@ mod tests {
     fn missing_config_creates_starter_without_warning() {
         let tmp = TempDir::new("missing");
         let storage = storage_in(&tmp.0);
-        let (cfg, created, warning) = load_or_create_config(&storage);
+        let LoadedConfig { config: cfg, created_starter: created, warning, saving_blocked } = load_or_create_config(&storage);
+        assert!(!saving_blocked);
         assert!(created);
         assert!(warning.is_none());
         assert!(storage.path.exists());
         assert!(backups_in(&tmp.0).is_empty());
-        let (reloaded, created2, warning2) = load_or_create_config(&storage);
+        let LoadedConfig { config: reloaded, created_starter: created2, warning: warning2, .. } = load_or_create_config(&storage);
         assert!(!created2);
         assert!(warning2.is_none());
         assert_eq!(reloaded.active_profile_id, cfg.active_profile_id);
@@ -392,7 +432,8 @@ mod tests {
         let original: &[u8] = b"{ \"profiles\": [ this is not json \xff";
         fs::write(&storage.path, original).unwrap();
 
-        let (cfg, created, warning) = load_or_create_config(&storage);
+        let LoadedConfig { config: cfg, created_starter: created, warning, saving_blocked } = load_or_create_config(&storage);
+        assert!(!saving_blocked);
         assert!(created);
         let warning = warning.expect("expected a warning for a corrupt config");
         assert!(warning.contains("backed up"), "warning: {}", warning);
@@ -417,7 +458,8 @@ mod tests {
         let original = serde_json::to_string_pretty(&future).unwrap();
         fs::write(&storage.path, &original).unwrap();
 
-        let (cfg, created, warning) = load_or_create_config(&storage);
+        let LoadedConfig { config: cfg, created_starter: created, warning, saving_blocked } = load_or_create_config(&storage);
+        assert!(!saving_blocked);
         assert!(created);
         assert_eq!(cfg.schema_version, SUPPORTED_SCHEMA_VERSION);
         assert!(cfg.profiles.iter().all(|p| p.name != "From The Future"));
@@ -427,5 +469,46 @@ mod tests {
         let backups = backups_in(&tmp.0);
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn unparseable_config_that_cannot_be_backed_up_blocks_saving() {
+        let tmp = TempDir::new("nobackup");
+        let storage = storage_in(&tmp.0);
+        let original = "{ definitely not json";
+        fs::write(&storage.path, original).unwrap();
+
+        let loaded = load_or_create_config_with(&storage, |_| Err("read-only volume".to_string()));
+        assert!(loaded.saving_blocked);
+        assert!(loaded.created_starter);
+        let warning = loaded.warning.expect("expected a warning");
+        assert!(warning.contains("could not be backed up"), "warning: {}", warning);
+        // The original file is untouched and nothing else was written.
+        assert_eq!(fs::read_to_string(&storage.path).unwrap(), original);
+        assert!(backups_in(&tmp.0).is_empty());
+    }
+
+    #[test]
+    fn bad_annotation_key_does_not_trigger_backup_and_reset() {
+        let tmp = TempDir::new("badkey");
+        let storage = storage_in(&tmp.0);
+        let mut cfg = build_starter_config();
+        cfg.profiles[0].name = "Mine".to_string();
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        value["annotations"] = serde_json::json!({
+            "nonsense": {"alias": "x"},
+            "192.168.1.20": {"alias": "nas", "pinned": true}
+        });
+        fs::write(&storage.path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let loaded = load_or_create_config(&storage);
+        assert!(!loaded.created_starter);
+        assert!(!loaded.saving_blocked);
+        assert!(loaded.warning.is_none());
+        assert!(backups_in(&tmp.0).is_empty());
+        assert_eq!(loaded.config.profiles[0].name, "Mine");
+        assert_eq!(loaded.config.annotations.len(), 1);
+        let nas: IpAddr = "192.168.1.20".parse().unwrap();
+        assert_eq!(loaded.config.annotations[&nas].alias.as_deref(), Some("nas"));
     }
 }

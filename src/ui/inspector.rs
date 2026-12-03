@@ -26,13 +26,13 @@ pub fn normalize_alias(raw: &str) -> Option<String> {
 }
 
 /// Write an alias into the annotation map without creating empty entries needlessly.
-fn store_alias(annotations: &mut HashMap<String, HostAnnotation>, key: &str, alias: Option<String>) {
-    match annotations.get_mut(key) {
+fn store_alias(annotations: &mut HashMap<IpAddr, HostAnnotation>, ip: IpAddr, alias: Option<String>) {
+    match annotations.get_mut(&ip) {
         Some(entry) => entry.alias = alias,
         None => {
             if let Some(a) = alias {
                 annotations.insert(
-                    key.to_string(),
+                    ip,
                     HostAnnotation {
                         alias: Some(a),
                         ..Default::default()
@@ -63,7 +63,7 @@ impl AliasEditState {
     pub fn sync_selection(
         &mut self,
         selected: Option<IpAddr>,
-        annotations: &mut HashMap<String, HostAnnotation>,
+        annotations: &mut HashMap<IpAddr, HostAnnotation>,
     ) {
         if self.ip == selected {
             return;
@@ -71,23 +71,23 @@ impl AliasEditState {
         self.commit(annotations);
         self.ip = selected;
         self.buf = selected
-            .and_then(|ip| annotations.get(&ip.to_string()))
+            .and_then(|ip| annotations.get(&ip))
             .and_then(|a| a.alias.clone())
             .unwrap_or_default();
         self.dirty = false;
     }
 
     /// Record an edit of the buffer: mark dirty and mirror the trimmed value in memory.
-    fn edited(&mut self, annotations: &mut HashMap<String, HostAnnotation>) {
+    fn edited(&mut self, annotations: &mut HashMap<IpAddr, HostAnnotation>) {
         self.dirty = true;
         if let Some(ip) = self.ip {
-            store_alias(annotations, &ip.to_string(), normalize_alias(&self.buf));
+            store_alias(annotations, ip, normalize_alias(&self.buf));
         }
     }
 
     /// Commit a pending edit: store the trimmed alias, normalize the buffer and request a
     /// config write. Returns true if there was something to commit.
-    pub fn commit(&mut self, annotations: &mut HashMap<String, HostAnnotation>) -> bool {
+    pub fn commit(&mut self, annotations: &mut HashMap<IpAddr, HostAnnotation>) -> bool {
         if !self.dirty {
             return false;
         }
@@ -97,7 +97,7 @@ impl AliasEditState {
         };
         let alias = normalize_alias(&self.buf);
         self.buf = alias.clone().unwrap_or_default();
-        store_alias(annotations, &ip.to_string(), alias);
+        store_alias(annotations, ip, alias);
         self.persist_pending = true;
         true
     }
@@ -112,7 +112,7 @@ pub fn render_inspector_panel(
     ui: &mut egui::Ui,
     ip: IpAddr,
     snap: &EngineSnapshot,
-    annotations: &mut HashMap<String, HostAnnotation>,
+    annotations: &mut HashMap<IpAddr, HostAnnotation>,
     alias_edit: &mut AliasEditState,
     p: &Palette,
 ) -> InspectorAction {
@@ -179,7 +179,7 @@ pub fn render_inspector_panel(
                         action = InspectorAction::Close;
                     }
 
-                    let pinned = annotations.get(&key).map(|a| a.pinned).unwrap_or(false);
+                    let pinned = annotations.get(&ip).map(|a| a.pinned).unwrap_or(false);
                     let pin_btn = ui
                         .add(
                             egui::Button::new(
@@ -191,7 +191,7 @@ pub fn render_inspector_panel(
                         )
                         .on_hover_text("Pin host on Radar & Wafer");
                     if pin_btn.clicked() {
-                        let entry = annotations.entry(key.clone()).or_default();
+                        let entry = annotations.entry(ip).or_default();
                         entry.pinned = !entry.pinned;
                         action = InspectorAction::AnnotationChanged;
                     }
@@ -355,7 +355,9 @@ pub fn render_inspector_panel(
                     ui.add_space(6.0);
                     if host.open_ports.is_empty() {
                         ui.label(
-                            egui::RichText::new(if host.enriched {
+                            egui::RichText::new(if host.enriched && !snap.service_scan {
+                                "Service scan disabled in config"
+                            } else if host.enriched {
                                 "No signature ports open"
                             } else {
                                 "Pending first echo reply"
@@ -613,13 +615,13 @@ mod tests {
         st.edited(&mut ann);
         // Buffer keeps the trailing space; in-memory value is trimmed; nothing persisted yet.
         assert_eq!(st.buf, "core ");
-        assert_eq!(ann["10.0.0.1"].alias.as_deref(), Some("core"));
+        assert_eq!(ann[&ip("10.0.0.1")].alias.as_deref(), Some("core"));
         assert!(!st.take_persist_request());
         st.buf = "core switch ".to_string();
         st.edited(&mut ann);
         assert!(st.commit(&mut ann));
         assert_eq!(st.buf, "core switch");
-        assert_eq!(ann["10.0.0.1"].alias.as_deref(), Some("core switch"));
+        assert_eq!(ann[&ip("10.0.0.1")].alias.as_deref(), Some("core switch"));
         assert!(st.take_persist_request());
         assert!(!st.take_persist_request());
         // Committing again without edits does nothing.
@@ -630,7 +632,7 @@ mod tests {
     fn alias_selection_change_commits_pending_edit_and_reseeds() {
         let mut ann = HashMap::new();
         ann.insert(
-            "10.0.0.2".to_string(),
+            ip("10.0.0.2"),
             HostAnnotation {
                 alias: Some("printer".into()),
                 pinned: true,
@@ -642,15 +644,15 @@ mod tests {
         st.buf = "nas box  ".to_string();
         st.edited(&mut ann);
         st.sync_selection(Some(ip("10.0.0.2")), &mut ann);
-        assert_eq!(ann["10.0.0.1"].alias.as_deref(), Some("nas box"));
+        assert_eq!(ann[&ip("10.0.0.1")].alias.as_deref(), Some("nas box"));
         assert!(st.take_persist_request());
         assert_eq!(st.buf, "printer");
         // Clearing the alias keeps the pin and stores None; closing the inspector commits.
         st.buf = "   ".to_string();
         st.edited(&mut ann);
         st.sync_selection(None, &mut ann);
-        assert_eq!(ann["10.0.0.2"].alias, None);
-        assert!(ann["10.0.0.2"].pinned);
+        assert_eq!(ann[&ip("10.0.0.2")].alias, None);
+        assert!(ann[&ip("10.0.0.2")].pinned);
         assert!(st.take_persist_request());
     }
 

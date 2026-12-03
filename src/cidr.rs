@@ -272,6 +272,7 @@ pub fn compile_profile(profile: &Profile, allow_dns: bool) -> CompiledProfile {
     let mut unresolved_specs = Vec::new();
     let mut seen_ips: HashSet<IpAddr> = HashSet::new();
     let mut truncation_reported = false;
+    let mut needs_dns = false;
 
     for (g_idx, group) in enabled_groups.iter().enumerate() {
         group_meta.push((group.id.clone(), group.name.clone(), group.accent));
@@ -325,6 +326,9 @@ pub fn compile_profile(profile: &Profile, allow_dns: bool) -> CompiledProfile {
                     }
                 }
                 Err(err) => {
+                    if !allow_dns && looks_like_hostname(&split_spec_and_label(raw).0) {
+                        needs_dns = true;
+                    }
                     unresolved_specs.push((group.name.clone(), err));
                 }
             }
@@ -378,7 +382,20 @@ pub fn compile_profile(profile: &Profile, allow_dns: bool) -> CompiledProfile {
         wafers,
         endpoint_groups,
         unresolved_specs,
+        needs_dns,
     }
+}
+
+/// True for specs that could be a DNS name (letters, digits, `-`, `_`, `.`, with at least
+/// one letter), i.e. ones a DNS-enabled compile might resolve. Malformed CIDRs and ranges
+/// (no letters, or containing `/`) never qualify.
+pub fn looks_like_hostname(spec: &str) -> bool {
+    !spec.is_empty()
+        && spec.len() <= 253
+        && spec.chars().any(|c| c.is_ascii_alphabetic())
+        && spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
 #[cfg(test)]
@@ -594,5 +611,49 @@ mod tests {
         );
         assert_eq!(compiled.targets.len(), MAX_HOSTS_PER_PROFILE);
         assert!(compiled.unresolved_specs.is_empty(), "{:?}", compiled.unresolved_specs);
+    }
+
+    #[test]
+    fn non_dns_compile_flags_hostname_specs_only() {
+        // IPs, CIDRs and ranges never need DNS.
+        let plain = compile_profile(
+            &profile(vec![group("a", &["192.168.1.0/24", "10.0.0.1-5", "1.1.1.1 # Cloudflare", "fe80::1"])]),
+            false,
+        );
+        assert!(!plain.needs_dns);
+
+        // Malformed numeric specs are reported but are not hostnames.
+        let malformed = compile_profile(
+            &profile(vec![group("a", &["10.0.0.0/33", "10.0.0.300", "192.168.1.10-300"])]),
+            false,
+        );
+        assert!(!malformed.needs_dns);
+        assert_eq!(malformed.unresolved_specs.len(), 3, "{:?}", malformed.unresolved_specs);
+
+        // A hostname (with or without a label) needs the DNS follow-up.
+        let named = compile_profile(
+            &profile(vec![group("a", &["1.1.1.1", "dns.quad9.net # Quad9"])]),
+            false,
+        );
+        assert!(named.needs_dns);
+        assert_eq!(named.targets.len(), 1);
+
+        // Hostnames in disabled groups are not compiled at all.
+        let mut disabled = group("b", &["nas.local"]);
+        disabled.enabled = false;
+        let off = compile_profile(&profile(vec![group("a", &["1.1.1.1"]), disabled]), false);
+        assert!(!off.needs_dns);
+    }
+
+    #[test]
+    fn hostname_heuristic() {
+        assert!(looks_like_hostname("nas.local"));
+        assert!(looks_like_hostname("my-printer"));
+        assert!(looks_like_hostname("dns.quad9.net"));
+        assert!(!looks_like_hostname(""));
+        assert!(!looks_like_hostname("10.0.0.300"));
+        assert!(!looks_like_hostname("10.0.0.0/33"));
+        assert!(!looks_like_hostname("bad host"));
+        assert!(!looks_like_hostname("http://example.com"));
     }
 }

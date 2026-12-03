@@ -91,12 +91,12 @@ fn main() -> eframe::Result<()> {
     }
 
     let storage = resolve_config_storage(cli_config_path.as_deref());
-    let (mut cfg, _created, config_warning) = load_or_create_config(&storage);
-    if let Some(warning) = &config_warning {
+    let mut loaded = load_or_create_config(&storage);
+    if let Some(warning) = &loaded.warning {
         eprintln!("sling: {}", warning);
     }
     if let Some(t) = cli_theme_override {
-        cfg.theme = t;
+        loaded.config.theme = t;
     }
 
     let icon = Arc::new(generate_window_icon());
@@ -115,7 +115,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Sling",
         native_options,
-        Box::new(move |cc| Ok(Box::new(SlingApp::new(cc, cfg, storage)))),
+        Box::new(move |cc| Ok(Box::new(SlingApp::new(cc, loaded, storage)))),
     )
 }
 

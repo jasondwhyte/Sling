@@ -28,7 +28,7 @@ pub fn log_rtt_radius(rtt_ms: f32) -> f32 {
 pub fn render_orbital_radar(
     ui: &mut egui::Ui,
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     filter: &HostFilter,
     selected_host: &mut Option<IpAddr>,
     radar_state: &mut RadarViewState,
@@ -199,7 +199,7 @@ pub fn render_orbital_radar(
         let py = center.y + angle.sin() * (*entry_r * max_r);
         let pos = Pos2::new(px, py);
 
-        let ann = annotations.get(&ip.to_string());
+        let ann = annotations.get(ip);
         let matches = filter.matches(host, ann);
 
         if let Some(hp) = hover_pos {
@@ -225,8 +225,7 @@ pub fn render_orbital_radar(
     for (host, pos, _, matches) in &nodes {
         let is_selected = *selected_host == Some(host.ip);
         let is_hovered = hovered_ip.map(|(ip, _)| ip) == Some(host.ip);
-        let key = host.ip.to_string();
-        let ann = annotations.get(&key);
+        let ann = annotations.get(&host.ip);
         let is_pinned = ann.map(|a| a.pinned).unwrap_or(false);
 
         let base_col = p.rtt_color(host.last_rtt_ms, host.status);
@@ -332,7 +331,7 @@ pub fn render_orbital_radar(
     // Floating precision hover HUD card
     if let Some((ip, node_pos)) = hovered_ip {
         if let Some(host) = snap.hosts.get(&ip) {
-            let ann = annotations.get(&ip.to_string());
+            let ann = annotations.get(&ip);
             paint_hover_hud(&painter, rect, node_pos, host, ann, p);
         }
     }

@@ -29,11 +29,16 @@ pub struct EnrichmentResult {
     pub device_kind: DeviceKind,
 }
 
+/// Discover hostname, MAC/vendor and (when `service_scan` is true) open signature ports for
+/// `ip`. `hostname` in the result only ever holds a discovered name; `existing_label` (the
+/// user's label from the target spec) is used solely as a keyword hint for device
+/// classification when nothing was discovered.
 pub fn enrich_host(
     ip: IpAddr,
     is_explicit_endpoint: bool,
     existing_label: Option<&str>,
     arp_cache: &HashMap<Ipv4Addr, String>,
+    service_scan: bool,
 ) -> EnrichmentResult {
     let private = is_private_ip(ip);
 
@@ -54,22 +59,20 @@ pub fn enrich_host(
     if hostname.is_none() {
         hostname = system_reverse_dns(ip);
     }
-    if hostname.is_none() {
-        hostname = existing_label.map(|s| s.to_string());
-    }
 
-    // 3. Lightweight signature port probe
-    let (ports, timeout) = if private {
-        (SIGNATURE_PORTS_LAN, Duration::from_millis(130))
-    } else {
-        (SIGNATURE_PORTS_WAN, Duration::from_millis(280))
-    };
-
+    // 3. Lightweight signature port probe (opt-out via `service_scan: false` in the config)
     let mut open_ports = Vec::new();
-    for &port in ports {
-        let addr = SocketAddr::new(ip, port);
-        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
-            open_ports.push(port);
+    if service_scan {
+        let (ports, timeout) = if private {
+            (SIGNATURE_PORTS_LAN, Duration::from_millis(130))
+        } else {
+            (SIGNATURE_PORTS_WAN, Duration::from_millis(280))
+        };
+        for &port in ports {
+            let addr = SocketAddr::new(ip, port);
+            if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+                open_ports.push(port);
+            }
         }
     }
 
@@ -78,7 +81,7 @@ pub fn enrich_host(
         is_explicit_endpoint,
         &open_ports,
         vendor.as_deref(),
-        hostname.as_deref(),
+        hostname.as_deref().or(existing_label),
     );
 
     EnrichmentResult {
@@ -399,5 +402,25 @@ mod tests {
         let start = Instant::now();
         assert_eq!(recv_matching_reply(&sock, Ipv4Addr::LOCALHOST, &mut buf, Duration::from_millis(100)), None);
         assert!(start.elapsed() >= Duration::from_millis(90));
+    }
+
+    #[test]
+    fn enrich_skips_port_probe_when_service_scan_disabled() {
+        // Positive control: listen on an unprivileged signature port on loopback if one is free.
+        let listener = [8080u16, 8443, 5000, 3389]
+            .iter()
+            .find_map(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).ok().map(|l| (port, l)));
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let arp = HashMap::new();
+
+        let res = enrich_host(ip, false, Some("printer"), &arp, false);
+        assert!(res.open_ports.is_empty(), "{:?}", res.open_ports);
+        // The label is never reported as a discovered hostname.
+        assert_ne!(res.hostname.as_deref(), Some("printer"));
+
+        if let Some((port, _l)) = &listener {
+            let scanned = enrich_host(ip, false, None, &arp, true);
+            assert!(scanned.open_ports.contains(port), "{:?}", scanned.open_ports);
+        }
     }
 }

@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Instant;
@@ -107,8 +107,27 @@ pub struct AppConfig {
     pub background_sweep_secs: u64,
     #[serde(default)]
     pub profiles: Vec<Profile>,
-    #[serde(default)]
-    pub annotations: HashMap<String, HostAnnotation>,
+    /// Per-host aliases / pins. Stored on disk as a JSON object keyed by the IP's string form;
+    /// keys that do not parse as an IP address are skipped on load instead of failing the file.
+    #[serde(default, deserialize_with = "deserialize_annotations")]
+    pub annotations: HashMap<IpAddr, HostAnnotation>,
+    /// Probe a handful of well-known TCP ports on discovered hosts to infer device badges.
+    /// Hostname / MAC / vendor discovery runs regardless.
+    #[serde(default = "default_true")]
+    pub service_scan: bool,
+}
+
+/// Deserialize the annotation map, dropping entries whose key is not a valid IP address so a
+/// single bad key never makes the whole config unloadable.
+fn deserialize_annotations<'de, D>(deserializer: D) -> Result<HashMap<IpAddr, HostAnnotation>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = HashMap::<String, HostAnnotation>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| k.trim().parse::<IpAddr>().ok().map(|ip| (ip, v)))
+        .collect())
 }
 
 fn default_version() -> u32 {
@@ -254,6 +273,9 @@ pub struct CompiledProfile {
     pub wafers: Vec<WaferBlock>,
     pub endpoint_groups: Vec<EndpointCardGroup>,
     pub unresolved_specs: Vec<(String, String)>,
+    /// Compiled with DNS disabled and at least one hostname-like spec was left unresolved,
+    /// so a DNS-enabled compile could add targets.
+    pub needs_dns: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -460,6 +482,8 @@ pub struct EngineSnapshot {
     pub wafers: Vec<WaferBlock>,
     pub endpoint_groups: Vec<EndpointCardGroup>,
     pub group_meta: Vec<(String, String, GroupAccent)>,
+    /// Whether enrichment probes signature TCP ports (`AppConfig::service_scan`).
+    pub service_scan: bool,
 }
 
 pub fn service_name(port: u16) -> &'static str {
@@ -648,5 +672,63 @@ mod tests {
         let mut swept = HostTelemetry::from_entry(&entry([192, 168, 1, 12], false, None));
         swept.record_probe(None, ProbeMethod::None, now);
         assert_eq!(swept.status, HostStatus::Unknown);
+    }
+
+    #[test]
+    fn annotations_load_from_string_keys_and_save_as_string_keys() {
+        let raw = r#"{"annotations": {"192.168.1.20": {"alias": "nas", "pinned": true}, "fe80::1": {"pinned": true}}}"#;
+        let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        let v4: IpAddr = "192.168.1.20".parse().unwrap();
+        let v6: IpAddr = "fe80::1".parse().unwrap();
+        assert_eq!(cfg.annotations.len(), 2);
+        let nas = &cfg.annotations[&v4];
+        assert_eq!(nas.alias.as_deref(), Some("nas"));
+        assert!(nas.pinned);
+        assert_eq!(cfg.annotations[&v6].alias, None);
+        assert!(cfg.annotations[&v6].pinned);
+
+        let out: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        let ann = out["annotations"].as_object().unwrap();
+        let mut keys: Vec<&str> = ann.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["192.168.1.20", "fe80::1"]);
+        assert_eq!(ann["192.168.1.20"]["alias"], "nas");
+        assert_eq!(ann["192.168.1.20"]["pinned"], true);
+        assert_eq!(ann["fe80::1"]["pinned"], true);
+
+        // The written form loads back identically.
+        let again: AppConfig = serde_json::from_value(out).unwrap();
+        assert_eq!(again.annotations.len(), 2);
+        assert_eq!(again.annotations[&v4].alias.as_deref(), Some("nas"));
+    }
+
+    #[test]
+    fn annotations_with_unparseable_keys_are_skipped_not_fatal() {
+        let raw = r#"{
+            "active_profile_id": "p",
+            "annotations": {
+                "not-an-ip": {"alias": "junk"},
+                "192.168.1.300": {"pinned": true},
+                "10.0.0.5": {"alias": "keep"}
+            }
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(raw).expect("bad keys must not fail the config");
+        assert_eq!(cfg.active_profile_id, "p");
+        assert_eq!(cfg.annotations.len(), 1);
+        let keep: IpAddr = "10.0.0.5".parse().unwrap();
+        assert_eq!(cfg.annotations[&keep].alias.as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn service_scan_defaults_on_and_round_trips() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.service_scan, "a missing field keeps the existing behaviour (scan on)");
+
+        let off: AppConfig = serde_json::from_str(r#"{"service_scan": false}"#).unwrap();
+        assert!(!off.service_scan);
+        let json = serde_json::to_string(&off).unwrap();
+        assert!(json.contains(r#""service_scan":false"#), "{}", json);
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!back.service_scan);
     }
 }

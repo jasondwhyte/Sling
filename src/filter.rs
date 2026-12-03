@@ -93,45 +93,19 @@ impl HostFilter {
                     .map(|s| s.to_ascii_lowercase().contains(v))
                     .unwrap_or(false),
                 FilterToken::Text(q) => {
-                    let ip_s = host.ip.to_string();
-                    if ip_s.contains(q) {
-                        true
-                    } else if host.group_name.to_ascii_lowercase().contains(q) {
-                        true
-                    } else if host
-                        .hostname
-                        .as_deref()
-                        .map(|s| s.to_ascii_lowercase().contains(q))
-                        .unwrap_or(false)
-                    {
-                        true
-                    } else if host
-                        .vendor
-                        .as_deref()
-                        .map(|s| s.to_ascii_lowercase().contains(q))
-                        .unwrap_or(false)
-                    {
-                        true
-                    } else if host
-                        .mac
-                        .as_deref()
-                        .map(|s| s.to_ascii_lowercase().contains(q))
-                        .unwrap_or(false)
-                    {
-                        true
-                    } else if ann
-                        .and_then(|a| a.alias.as_deref())
-                        .map(|s| s.to_ascii_lowercase().contains(q))
-                        .unwrap_or(false)
-                    {
-                        true
-                    } else if host.device_kind.label().to_ascii_lowercase().contains(q) {
-                        true
-                    } else {
-                        host.open_ports.iter().any(|&p| {
-                            p.to_string() == *q || service_name(p).to_ascii_lowercase().contains(q)
+                    let q = q.as_str();
+                    let has = |s: Option<&str>| s.map(|s| s.to_ascii_lowercase().contains(q)).unwrap_or(false);
+                    host.ip.to_string().contains(q)
+                        || host.group_name.to_ascii_lowercase().contains(q)
+                        || has(host.hostname.as_deref())
+                        || has(host.input_label.as_deref())
+                        || has(host.vendor.as_deref())
+                        || has(host.mac.as_deref())
+                        || has(ann.and_then(|a| a.alias.as_deref()))
+                        || host.device_kind.label().to_ascii_lowercase().contains(q)
+                        || host.open_ports.iter().any(|&p| {
+                            p.to_string() == q || service_name(p).to_ascii_lowercase().contains(q)
                         })
-                    }
                 }
             };
             if !ok {
@@ -175,5 +149,31 @@ mod tests {
         assert!(HostFilter::parse("vendor:rasp alive").matches(&h, None));
         assert!(!HostFilter::parse(">10ms").matches(&h, None));
         assert!(!HostFilter::parse("loss").matches(&h, None));
+    }
+
+    #[test]
+    fn free_text_matches_input_label_and_alias() {
+        let entry = TargetEntry {
+            ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            group_name: "Edge".into(),
+            group_index: 0,
+            group_accent: GroupAccent::Cyan,
+            is_explicit_endpoint: true,
+            input_label: Some("Cloudflare Primary".into()),
+            sector_slot: 0.5,
+        };
+        let h = HostTelemetry::from_entry(&entry);
+        assert_eq!(h.hostname, None, "labels are not copied into hostname");
+
+        assert!(HostFilter::parse("cloudflare").matches(&h, None));
+        assert!(HostFilter::parse("PRIMARY").matches(&h, None));
+        assert!(!HostFilter::parse("google").matches(&h, None));
+
+        let ann = HostAnnotation {
+            alias: Some("my-dns".into()),
+            pinned: false,
+        };
+        assert!(HostFilter::parse("my-dns").matches(&h, Some(&ann)));
+        assert!(HostFilter::parse("cloudflare").matches(&h, Some(&ann)));
     }
 }

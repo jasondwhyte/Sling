@@ -3,6 +3,7 @@ use crate::model::{service_name, EngineSnapshot, HostAnnotation, HostStatus, Hos
 use crate::ui::theme::{format_rtt, mono, paint_device_glyph, sans, with_alpha, Palette};
 use crate::ui::wafer::paint_mini_sparkline;
 use eframe::egui::{self, CornerRadius, Rect, Sense, Stroke, Vec2};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -37,7 +38,7 @@ impl Default for TableViewState {
 pub fn render_table_lens(
     ui: &mut egui::Ui,
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     filter: &HostFilter,
     selected_host: &mut Option<IpAddr>,
     state: &mut TableViewState,
@@ -48,7 +49,7 @@ pub fn render_table_lens(
         .iter()
         .filter_map(|ip| snap.hosts.get(ip))
         .filter(|h| {
-            let ann = annotations.get(&h.ip.to_string());
+            let ann = annotations.get(&h.ip);
             if !filter.matches(h, ann) {
                 return false;
             }
@@ -60,32 +61,7 @@ pub fn render_table_lens(
         })
         .collect();
 
-    rows.sort_by(|a, b| {
-        let ord = match state.sort_col {
-            SortColumn::Status => status_rank(a.status).cmp(&status_rank(b.status)).then_with(|| a.ip.cmp(&b.ip)),
-            SortColumn::Ip => a.ip.cmp(&b.ip),
-            SortColumn::Name => {
-                let na = a.display_name(annotations.get(&a.ip.to_string())).to_ascii_lowercase();
-                let nb = b.display_name(annotations.get(&b.ip.to_string())).to_ascii_lowercase();
-                na.cmp(&nb).then_with(|| a.ip.cmp(&b.ip))
-            }
-            SortColumn::Group => a.group_name.cmp(&b.group_name).then_with(|| a.ip.cmp(&b.ip)),
-            SortColumn::Rtt => {
-                let ra = a.last_rtt_ms.unwrap_or(f32::INFINITY);
-                let rb = b.last_rtt_ms.unwrap_or(f32::INFINITY);
-                ra.partial_cmp(&rb).unwrap_or(Ordering::Equal).then_with(|| a.ip.cmp(&b.ip))
-            }
-            SortColumn::Jitter => a
-                .jitter_ms
-                .partial_cmp(&b.jitter_ms)
-                .unwrap_or(Ordering::Equal),
-            SortColumn::Loss => a
-                .recent_loss_pct()
-                .partial_cmp(&b.recent_loss_pct())
-                .unwrap_or(Ordering::Equal),
-        };
-        if state.sort_asc { ord } else { ord.reverse() }
-    });
+    sort_rows(&mut rows, annotations, state.sort_col, state.sort_asc);
 
     egui::Frame::new()
         .fill(p.bg_canvas)
@@ -163,7 +139,7 @@ pub fn render_table_lens(
                         .show_rows(ui, row_h, rows.len(), |ui, row_range| {
                             for idx in row_range {
                                 let host = rows[idx];
-                                let ann = annotations.get(&host.ip.to_string());
+                                let ann = annotations.get(&host.ip);
                                 let is_selected = *selected_host == Some(host.ip);
                                 let (rrect, resp) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), row_h),
@@ -347,6 +323,60 @@ fn header_btn(
     }
 }
 
+/// Per-row sort key, computed once per frame (not once per comparison).
+#[derive(Debug, Clone, PartialEq)]
+enum SortKey<'a> {
+    /// Sort by the IP tiebreak alone.
+    Ip,
+    Rank(u8),
+    Text(Cow<'a, str>),
+    Num(f32),
+}
+
+fn sort_key<'a>(
+    col: SortColumn,
+    h: &'a HostTelemetry,
+    annotations: &'a HashMap<IpAddr, HostAnnotation>,
+) -> SortKey<'a> {
+    match col {
+        SortColumn::Status => SortKey::Rank(status_rank(h.status)),
+        SortColumn::Ip => SortKey::Ip,
+        SortColumn::Name => {
+            SortKey::Text(Cow::Owned(h.display_name(annotations.get(&h.ip)).to_ascii_lowercase()))
+        }
+        SortColumn::Group => SortKey::Text(Cow::Borrowed(h.group_name.as_str())),
+        SortColumn::Rtt => SortKey::Num(h.last_rtt_ms.unwrap_or(f32::INFINITY)),
+        SortColumn::Jitter => SortKey::Num(h.jitter_ms),
+        SortColumn::Loss => SortKey::Num(h.recent_loss_pct()),
+    }
+}
+
+/// Primary key, then IP as the tiebreak; descending reverses the whole ordering.
+fn compare_keyed(a: (&SortKey, IpAddr), b: (&SortKey, IpAddr), asc: bool) -> Ordering {
+    let primary = match (a.0, b.0) {
+        (SortKey::Rank(x), SortKey::Rank(y)) => x.cmp(y),
+        (SortKey::Text(x), SortKey::Text(y)) => x.cmp(y),
+        (SortKey::Num(x), SortKey::Num(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        _ => Ordering::Equal,
+    };
+    let ord = primary.then_with(|| a.1.cmp(&b.1));
+    if asc { ord } else { ord.reverse() }
+}
+
+/// Sort table rows by `col`, computing each row's key once.
+fn sort_rows(
+    rows: &mut Vec<&HostTelemetry>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
+    col: SortColumn,
+    asc: bool,
+) {
+    let mut keyed: Vec<(SortKey, &HostTelemetry)> =
+        rows.iter().map(|h| (sort_key(col, h, annotations), *h)).collect();
+    keyed.sort_by(|a, b| compare_keyed((&a.0, a.1.ip), (&b.0, b.1.ip), asc));
+    rows.clear();
+    rows.extend(keyed.into_iter().map(|(_, h)| h));
+}
+
 fn status_rank(s: HostStatus) -> u8 {
     match s {
         HostStatus::Alive => 0,
@@ -363,5 +393,94 @@ fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{GroupAccent, ProbeMethod, TargetEntry};
+    use std::time::Instant;
+
+    fn host(last: u8, group: &str, label: Option<&str>) -> HostTelemetry {
+        HostTelemetry::from_entry(&TargetEntry {
+            ip: IpAddr::from([10, 0, 0, last]),
+            group_name: group.into(),
+            group_index: 0,
+            group_accent: GroupAccent::Cyan,
+            is_explicit_endpoint: true,
+            input_label: label.map(str::to_string),
+            sector_slot: 0.5,
+        })
+    }
+
+    fn order(hosts: &[HostTelemetry], ann: &HashMap<IpAddr, HostAnnotation>, col: SortColumn, asc: bool) -> Vec<u8> {
+        let mut rows: Vec<&HostTelemetry> = hosts.iter().collect();
+        sort_rows(&mut rows, ann, col, asc);
+        rows.iter()
+            .map(|h| match h.ip {
+                IpAddr::V4(v4) => v4.octets()[3],
+                IpAddr::V6(_) => 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jitter_and_loss_ties_break_by_ip_in_both_directions() {
+        // Inserted out of IP order; all have equal jitter and loss.
+        let hosts = vec![host(3, "g", None), host(1, "g", None), host(2, "g", None)];
+        let ann = HashMap::new();
+        for col in [SortColumn::Jitter, SortColumn::Loss] {
+            assert_eq!(order(&hosts, &ann, col, true), vec![1, 2, 3], "{:?}", col);
+            assert_eq!(order(&hosts, &ann, col, false), vec![3, 2, 1], "{:?}", col);
+        }
+    }
+
+    #[test]
+    fn numeric_columns_sort_by_value_then_ip() {
+        let now = Instant::now();
+        let mut a = host(1, "g", None);
+        let mut b = host(2, "g", None);
+        let c = host(3, "g", None); // never probed: no RTT, sorts last ascending
+        a.record_probe(Some(20.0), ProbeMethod::Icmp, now);
+        b.record_probe(Some(5.0), ProbeMethod::Icmp, now);
+        a.jitter_ms = 1.0;
+        b.jitter_ms = 4.0;
+        let mut lossy = host(4, "g", None);
+        lossy.record_probe(None, ProbeMethod::None, now);
+        let hosts = vec![a, b, c, lossy];
+        let ann = HashMap::new();
+        assert_eq!(order(&hosts, &ann, SortColumn::Rtt, true), vec![2, 1, 3, 4]);
+        assert_eq!(order(&hosts, &ann, SortColumn::Jitter, false), vec![2, 1, 4, 3]);
+        assert_eq!(order(&hosts, &ann, SortColumn::Loss, false), vec![4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn name_sort_is_case_insensitive_and_uses_aliases() {
+        let hosts = vec![
+            host(1, "g", Some("zeta")),
+            host(2, "g", Some("Alpha")),
+            host(3, "g", Some("beta")),
+            host(4, "g", Some("BETA")),
+        ];
+        let mut ann = HashMap::new();
+        ann.insert(
+            IpAddr::from([10, 0, 0, 1]),
+            HostAnnotation {
+                alias: Some("aardvark".into()),
+                pinned: false,
+            },
+        );
+        assert_eq!(order(&hosts, &ann, SortColumn::Name, true), vec![1, 2, 3, 4]);
+        assert_eq!(order(&hosts, &ann, SortColumn::Name, false), vec![4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn group_ip_and_status_sort_then_ip() {
+        let hosts = vec![host(2, "b", None), host(3, "a", None), host(1, "b", None)];
+        let ann = HashMap::new();
+        assert_eq!(order(&hosts, &ann, SortColumn::Group, true), vec![3, 1, 2]);
+        assert_eq!(order(&hosts, &ann, SortColumn::Ip, true), vec![1, 2, 3]);
+        assert_eq!(order(&hosts, &ann, SortColumn::Status, true), vec![1, 2, 3]);
     }
 }
