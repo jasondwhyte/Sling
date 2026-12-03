@@ -11,7 +11,7 @@ use std::time::Instant;
 pub fn render_wafer_deck(
     ui: &mut egui::Ui,
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     filter: &HostFilter,
     selected_host: &mut Option<IpAddr>,
     p: &Palette,
@@ -34,15 +34,11 @@ pub fn render_wafer_deck(
 
                     // Section 2: 16x16 /24 Subnet Silicon Wafers
                     if !snap.wafers.is_empty() {
-                        let avail_w = ui.available_width();
-                        let card_min_w = 286.0;
-                        let cols = ((avail_w / (card_min_w + 12.0)).floor() as usize).clamp(1, 3);
-                        let card_w = ((avail_w - (cols.saturating_sub(1) as f32) * 12.0) / cols as f32)
-                            .max(250.0);
+                        let (cols, card_w) = wafer_deck_columns(ui.available_width());
 
                         for chunk in snap.wafers.chunks(cols) {
                             ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.spacing_mut().item_spacing.x = CARD_GAP;
                                 for wafer in chunk {
                                     render_single_wafer_card(
                                         ui,
@@ -86,7 +82,7 @@ fn render_endpoint_group_card(
     ui: &mut egui::Ui,
     eg: &EndpointCardGroup,
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     filter: &HostFilter,
     filter_active: bool,
     selected_host: &mut Option<IpAddr>,
@@ -144,7 +140,7 @@ fn render_endpoint_group_card(
                         let Some(host) = snap.hosts.get(&ip) else {
                             continue;
                         };
-                        let ann = annotations.get(&ip.to_string());
+                        let ann = annotations.get(&ip);
                         let matches = filter.matches(host, ann);
                         let is_selected = *selected_host == Some(ip);
 
@@ -223,13 +219,47 @@ fn render_endpoint_group_card(
         });
 }
 
+const CARD_GAP: f32 = 12.0;
+const CARD_MIN_W: f32 = 286.0;
+const CARD_MAX_COLS: usize = 3;
+/// Horizontal space a wafer card's frame adds around its content: 2 x 12 px inner margin
+/// plus 2 x 1 px stroke (egui 0.31 includes the stroke in the frame's size).
+const CARD_CHROME_W: f32 = 26.0;
+const GRID_AXIS_LEFT: f32 = 18.0;
+const GRID_AXIS_TOP: f32 = 14.0;
+const GRID_GAP: f32 = 2.2;
+const GRID_MAX_SIDE: f32 = 320.0;
+const GRID_MIN_CELL: f32 = 4.0;
+
+/// Number of wafer cards per row and the outer width of each card, so that
+/// `cols * card_w + (cols - 1) * CARD_GAP <= avail_w` (whole pixels, never negative).
+fn wafer_deck_columns(avail_w: f32) -> (usize, f32) {
+    let avail = avail_w.max(0.0);
+    let cols = (((avail + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize).clamp(1, CARD_MAX_COLS);
+    let card_w = ((avail - (cols - 1) as f32 * CARD_GAP) / cols as f32).floor().max(0.0);
+    (cols, card_w)
+}
+
+/// Content width inside a wafer card of outer width `card_w`.
+fn wafer_card_content_width(card_w: f32) -> f32 {
+    (card_w - CARD_CHROME_W).max(0.0)
+}
+
+/// Cell size and total grid side (without axis labels) for a 16x16 wafer grid that must fit
+/// in `content_w` together with the row-label column.
+fn wafer_grid_metrics(content_w: f32) -> (f32, f32) {
+    let side = (content_w - GRID_AXIS_LEFT).min(GRID_MAX_SIDE);
+    let cell = ((side - GRID_GAP * 15.0) / 16.0).floor().max(GRID_MIN_CELL);
+    (cell, cell * 16.0 + GRID_GAP * 15.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_single_wafer_card(
     ui: &mut egui::Ui,
     wafer: &WaferBlock,
     card_w: f32,
     snap: &EngineSnapshot,
-    annotations: &HashMap<String, HostAnnotation>,
+    annotations: &HashMap<IpAddr, HostAnnotation>,
     filter: &HostFilter,
     filter_active: bool,
     selected_host: &mut Option<IpAddr>,
@@ -268,209 +298,224 @@ fn render_single_wafer_card(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
-            ui.set_width((card_w - 26.0).max(220.0));
+            ui.set_width(wafer_card_content_width(card_w));
+            // Frame::show hands us the parent's (horizontal) layout; stack the card explicitly.
+            ui.vertical(|ui| {
+                // Header bar
+                ui.horizontal(|ui| {
+                    let spacing = ui.spacing().item_spacing.x;
+                    let up_txt = format!("{} up", alive_count);
+                    let med_txt = med.map(|m| format!("med {}", format_rtt(Some(m))));
+                    let text_w = |t: &str, font: egui::FontId| {
+                        ui.fonts(|f| f.layout_no_wrap(t.to_string(), font, Color32::WHITE).size().x)
+                    };
+                    let right_w = text_w(&up_txt, mono(10.5))
+                        + med_txt.as_deref().map(|t| text_w(t, mono(10.0)) + spacing).unwrap_or(0.0);
 
-            // Header bar
-            ui.horizontal(|ui| {
-                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                ui.painter().circle_filled(dot_r.center(), 3.8, gcol);
-                ui.label(
-                    egui::RichText::new(&wafer.title)
-                        .font(mono(12.0))
-                        .strong()
-                        .color(p.text_primary),
-                );
-                ui.label(
-                    egui::RichText::new(&wafer.group_name)
-                        .font(sans(10.5))
-                        .color(p.text_secondary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 3.8, gcol);
                     ui.label(
-                        egui::RichText::new(format!("{} up", alive_count))
-                            .font(mono(10.5))
-                            .color(if alive_count > 0 { p.emerald } else { p.text_muted }),
+                        egui::RichText::new(&wafer.title)
+                            .font(mono(12.0))
+                            .strong()
+                            .color(p.text_primary),
                     );
-                    if let Some(m) = med {
-                        ui.label(
-                            egui::RichText::new(format!("med {}", format_rtt(Some(m))))
-                                .font(mono(10.0))
-                                .color(p.text_secondary),
-                        );
+                    // The group name gets what the right-aligned stats leave, truncated with an
+                    // ellipsis (and dropped when even that would be unreadable).
+                    let name_w = ui.available_width() - right_w - spacing;
+                    if name_w >= 24.0 {
+                        ui.scope(|ui| {
+                            ui.set_max_width(name_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&wafer.group_name)
+                                        .font(sans(10.5))
+                                        .color(p.text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        });
                     }
-                });
-            });
-
-            ui.add_space(8.0);
-
-            // 16x16 Silicon Wafer Grid
-            let inner_w = ui.available_width();
-            let axis_left = 18.0;
-            let axis_top = 14.0;
-            let gap = 2.2;
-            let grid_side = (inner_w - axis_left).min(320.0).max(180.0);
-            let cell_sz = ((grid_side - gap * 15.0) / 16.0).floor().max(8.0);
-            let actual_grid = cell_sz * 16.0 + gap * 15.0;
-
-            let (grid_rect, resp) = ui.allocate_exact_size(
-                Vec2::new(axis_left + actual_grid, axis_top + actual_grid),
-                Sense::click(),
-            );
-            let painter = ui.painter_at(grid_rect);
-            let origin = grid_rect.left_top() + Vec2::new(axis_left, axis_top);
-
-            // Column hex indices 0..F
-            for col in 0..16usize {
-                let cx = origin.x + col as f32 * (cell_sz + gap) + cell_sz * 0.5;
-                painter.text(
-                    Pos2::new(cx, grid_rect.top() + 5.0),
-                    Align2::CENTER_CENTER,
-                    format!("{:X}", col),
-                    mono(8.5),
-                    p.text_muted,
-                );
-            }
-            // Row hex indices 00..F0
-            for row in 0..16usize {
-                let cy = origin.y + row as f32 * (cell_sz + gap) + cell_sz * 0.5;
-                painter.text(
-                    Pos2::new(grid_rect.left() + 8.0, cy),
-                    Align2::CENTER_CENTER,
-                    format!("{:X}0", row),
-                    mono(8.5),
-                    p.text_muted,
-                );
-            }
-
-            let hover_pos = resp.hover_pos();
-            let mut hovered_cell: Option<(u8, Rect)> = None;
-
-            for idx in 0..256usize {
-                let row = idx / 16;
-                let col = idx % 16;
-                let x = origin.x + col as f32 * (cell_sz + gap);
-                let y = origin.y + row as f32 * (cell_sz + gap);
-                let crect = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(cell_sz));
-                let oct = idx as u8;
-
-                if !wafer.active_mask[idx] {
-                    painter.rect_filled(crect, CornerRadius::same(2), p.cell_masked);
-                    continue;
-                }
-
-                let ip = wafer.ip_at(oct);
-                let is_hovered = hover_pos.map(|hp| crect.contains(hp)).unwrap_or(false);
-                if is_hovered {
-                    hovered_cell = Some((oct, crect));
-                }
-
-                let is_selected = *selected_host == Some(ip);
-                let ann = annotations.get(&ip.to_string());
-                let is_pinned = ann.map(|a| a.pinned).unwrap_or(false);
-
-                let (fill, glow_flash) = if let Some(host) = snap.hosts.get(&ip) {
-                    let matches = filter.matches(host, ann);
-                    let flash = host
-                        .last_reply_at
-                        .map(|t| (1.0 - (now.duration_since(t).as_secs_f32() / 0.45)).clamp(0.0, 1.0))
-                        .unwrap_or(0.0);
-
-                    let c = match host.status {
-                        HostStatus::Alive | HostStatus::Degraded => {
-                            let base = p.rtt_color(host.last_rtt_ms, host.status);
-                            if filter_active && !matches && !is_selected {
-                                with_alpha(base, 42)
-                            } else if flash > 0.05 {
-                                lerp_color(base, Color32::WHITE, flash * if p.dark { 0.45 } else { 0.25 })
-                            } else {
-                                base
-                            }
-                        }
-                        HostStatus::Down => {
-                            if host.ever_seen {
-                                with_alpha(p.crimson, if filter_active && !matches { 40 } else { 150 })
-                            } else {
-                                p.cell_idle
-                            }
-                        }
-                        HostStatus::Unknown => p.cell_idle,
-                    };
-                    (c, if host.status.is_reachable() && (!filter_active || matches) { flash } else { 0.0 })
-                } else {
-                    (p.cell_idle, 0.0)
-                };
-
-                painter.rect_filled(crect, CornerRadius::same(2), fill);
-
-                // Subtle phosphor glow halo on freshly echoed cells
-                if glow_flash > 0.12 && p.dark {
-                    paint_glow_dot(&painter, crect.center(), cell_sz * 0.22, fill, true, glow_flash);
-                }
-
-                if is_pinned {
-                    painter.circle_filled(
-                        Pos2::new(crect.right() - 2.5, crect.top() + 2.5),
-                        1.8,
-                        Color32::WHITE,
-                    );
-                }
-
-                if is_selected {
-                    painter.rect_stroke(
-                        crect.expand(1.2),
-                        CornerRadius::same(3),
-                        Stroke::new(1.6_f32, p.text_primary),
-                        egui::StrokeKind::Outside,
-                    );
-                } else if is_hovered {
-                    painter.rect_stroke(
-                        crect.expand(0.8),
-                        CornerRadius::same(3),
-                        Stroke::new(1.2_f32, p.accent),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-            }
-
-            if resp.clicked() {
-                if let Some((oct, _)) = hovered_cell {
-                    *selected_host = Some(wafer.ip_at(oct));
-                }
-            }
-
-            // Compact inline footer readout under wafer showing hovered cell live!
-            ui.add_space(6.0);
-            if let Some((oct, _)) = hovered_cell {
-                let ip = wafer.ip_at(oct);
-                if let Some(h) = snap.hosts.get(&ip) {
-                    let ann = annotations.get(&ip.to_string());
-                    let nm = h.display_name(ann);
-                    let extra = if !nm.is_empty() {
-                        format!("  {}", truncate(nm, 16))
-                    } else if let Some(v) = h.vendor.as_deref() {
-                        format!("  {}", truncate(v, 14))
-                    } else {
-                        String::new()
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(ip.to_string()).font(mono(10.5)).color(p.text_primary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new(format_rtt(h.last_rtt_ms))
+                            egui::RichText::new(up_txt)
                                 .font(mono(10.5))
-                                .color(p.rtt_color(h.last_rtt_ms, h.status)),
+                                .color(if alive_count > 0 { p.emerald } else { p.text_muted }),
                         );
-                        if !extra.is_empty() {
-                            ui.label(egui::RichText::new(extra).font(sans(10.5)).color(p.text_secondary));
+                        if let Some(t) = med_txt {
+                            ui.label(egui::RichText::new(t).font(mono(10.0)).color(p.text_secondary));
                         }
                     });
-                }
-            } else {
-                ui.label(
-                    egui::RichText::new("Hover or click any cell (.1 – .254) to inspect")
-                        .font(sans(10.0))
-                        .color(p.text_muted),
+                });
+
+                ui.add_space(8.0);
+
+                // 16x16 Silicon Wafer Grid
+                let axis_left = GRID_AXIS_LEFT;
+                let axis_top = GRID_AXIS_TOP;
+                let gap = GRID_GAP;
+                let (cell_sz, actual_grid) = wafer_grid_metrics(ui.available_width());
+
+                let (grid_rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(axis_left + actual_grid, axis_top + actual_grid),
+                    Sense::click(),
                 );
-            }
+                let painter = ui.painter_at(grid_rect);
+                let origin = grid_rect.left_top() + Vec2::new(axis_left, axis_top);
+
+                // Column hex indices 0..F
+                for col in 0..16usize {
+                    let cx = origin.x + col as f32 * (cell_sz + gap) + cell_sz * 0.5;
+                    painter.text(
+                        Pos2::new(cx, grid_rect.top() + 5.0),
+                        Align2::CENTER_CENTER,
+                        format!("{:X}", col),
+                        mono(8.5),
+                        p.text_muted,
+                    );
+                }
+                // Row hex indices 00..F0
+                for row in 0..16usize {
+                    let cy = origin.y + row as f32 * (cell_sz + gap) + cell_sz * 0.5;
+                    painter.text(
+                        Pos2::new(grid_rect.left() + 8.0, cy),
+                        Align2::CENTER_CENTER,
+                        format!("{:X}0", row),
+                        mono(8.5),
+                        p.text_muted,
+                    );
+                }
+
+                let hover_pos = resp.hover_pos();
+                let mut hovered_cell: Option<(u8, Rect)> = None;
+
+                for idx in 0..256usize {
+                    let row = idx / 16;
+                    let col = idx % 16;
+                    let x = origin.x + col as f32 * (cell_sz + gap);
+                    let y = origin.y + row as f32 * (cell_sz + gap);
+                    let crect = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(cell_sz));
+                    let oct = idx as u8;
+
+                    if !wafer.active_mask[idx] {
+                        painter.rect_filled(crect, CornerRadius::same(2), p.cell_masked);
+                        continue;
+                    }
+
+                    let ip = wafer.ip_at(oct);
+                    let is_hovered = hover_pos.map(|hp| crect.contains(hp)).unwrap_or(false);
+                    if is_hovered {
+                        hovered_cell = Some((oct, crect));
+                    }
+
+                    let is_selected = *selected_host == Some(ip);
+                    let ann = annotations.get(&ip);
+                    let is_pinned = ann.map(|a| a.pinned).unwrap_or(false);
+
+                    let (fill, glow_flash) = if let Some(host) = snap.hosts.get(&ip) {
+                        let matches = filter.matches(host, ann);
+                        let flash = host
+                            .last_reply_at
+                            .map(|t| (1.0 - (now.duration_since(t).as_secs_f32() / 0.45)).clamp(0.0, 1.0))
+                            .unwrap_or(0.0);
+
+                        let c = match host.status {
+                            HostStatus::Alive | HostStatus::Degraded => {
+                                let base = p.rtt_color(host.last_rtt_ms, host.status);
+                                if filter_active && !matches && !is_selected {
+                                    with_alpha(base, 42)
+                                } else if flash > 0.05 {
+                                    lerp_color(base, Color32::WHITE, flash * if p.dark { 0.45 } else { 0.25 })
+                                } else {
+                                    base
+                                }
+                            }
+                            HostStatus::Down => {
+                                if host.ever_seen {
+                                    with_alpha(p.crimson, if filter_active && !matches { 40 } else { 150 })
+                                } else {
+                                    p.cell_idle
+                                }
+                            }
+                            HostStatus::Unknown => p.cell_idle,
+                        };
+                        (c, if host.status.is_reachable() && (!filter_active || matches) { flash } else { 0.0 })
+                    } else {
+                        (p.cell_idle, 0.0)
+                    };
+
+                    painter.rect_filled(crect, CornerRadius::same(2), fill);
+
+                    // Subtle phosphor glow halo on freshly echoed cells
+                    if glow_flash > 0.12 && p.dark {
+                        paint_glow_dot(&painter, crect.center(), cell_sz * 0.22, fill, true, glow_flash);
+                    }
+
+                    if is_pinned {
+                        painter.circle_filled(
+                            Pos2::new(crect.right() - 2.5, crect.top() + 2.5),
+                            1.8,
+                            Color32::WHITE,
+                        );
+                    }
+
+                    if is_selected {
+                        painter.rect_stroke(
+                            crect.expand(1.2),
+                            CornerRadius::same(3),
+                            Stroke::new(1.6_f32, p.text_primary),
+                            egui::StrokeKind::Outside,
+                        );
+                    } else if is_hovered {
+                        painter.rect_stroke(
+                            crect.expand(0.8),
+                            CornerRadius::same(3),
+                            Stroke::new(1.2_f32, p.accent),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                }
+
+                if resp.clicked() {
+                    if let Some((oct, _)) = hovered_cell {
+                        *selected_host = Some(wafer.ip_at(oct));
+                    }
+                }
+
+                // Compact inline footer readout under wafer showing hovered cell live!
+                ui.add_space(6.0);
+                if let Some((oct, _)) = hovered_cell {
+                    let ip = wafer.ip_at(oct);
+                    if let Some(h) = snap.hosts.get(&ip) {
+                        let ann = annotations.get(&ip);
+                        let nm = h.display_name(ann);
+                        let extra = if !nm.is_empty() {
+                            format!("  {}", truncate(nm, 16))
+                        } else if let Some(v) = h.vendor.as_deref() {
+                            format!("  {}", truncate(v, 14))
+                        } else {
+                            String::new()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(ip.to_string()).font(mono(10.5)).color(p.text_primary));
+                            ui.label(
+                                egui::RichText::new(format_rtt(h.last_rtt_ms))
+                                    .font(mono(10.5))
+                                    .color(p.rtt_color(h.last_rtt_ms, h.status)),
+                            );
+                            if !extra.is_empty() {
+                                ui.label(egui::RichText::new(extra).font(sans(10.5)).color(p.text_secondary));
+                            }
+                        });
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("Hover or click any cell (.1 – .254) to inspect")
+                            .font(sans(10.0))
+                            .color(p.text_muted),
+                    );
+                }
+            });
         });
 }
 
@@ -534,5 +579,51 @@ fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deck_columns_fit_available_width() {
+        for w in (0..=2400).map(|w| w as f32 * 0.5) {
+            let (cols, card_w) = wafer_deck_columns(w);
+            assert!((1..=CARD_MAX_COLS).contains(&cols));
+            assert!(card_w >= 0.0);
+            if w >= CARD_MIN_W {
+                let total = cols as f32 * card_w + (cols - 1) as f32 * CARD_GAP;
+                assert!(total <= w + 1e-3, "w={w} cols={cols} card_w={card_w}");
+                assert!(card_w >= CARD_MIN_W, "w={w} card_w={card_w}");
+            }
+        }
+        // Two minimum-width cards plus a gap is exactly enough for two columns.
+        assert_eq!(wafer_deck_columns(2.0 * CARD_MIN_W + CARD_GAP).0, 2);
+        assert_eq!(wafer_deck_columns(2.0 * CARD_MIN_W + CARD_GAP - 1.0).0, 1);
+        assert_eq!(wafer_deck_columns(5000.0).0, 3);
+    }
+
+    #[test]
+    fn grid_fits_inside_card_content() {
+        // From the narrowest card the deck produces (single pane at 840 px with the
+        // inspector open is ~480 px; a 3-column row bottoms out at CARD_MIN_W) upward.
+        for w in (0..=1600).map(|w| w as f32 * 0.5) {
+            let (_, card_w) = wafer_deck_columns(w);
+            let content = wafer_card_content_width(card_w);
+            let (cell, grid) = wafer_grid_metrics(content);
+            assert!(cell >= GRID_MIN_CELL);
+            assert!((grid - (cell * 16.0 + GRID_GAP * 15.0)).abs() < 1e-3);
+            assert!(grid <= GRID_MAX_SIDE);
+            if content >= GRID_AXIS_LEFT + GRID_MIN_CELL * 16.0 + GRID_GAP * 15.0 {
+                assert!(GRID_AXIS_LEFT + grid <= content + 1e-3, "w={w} content={content} grid={grid}");
+            }
+        }
+    }
+
+    #[test]
+    fn card_content_width_never_negative() {
+        assert_eq!(wafer_card_content_width(10.0), 0.0);
+        assert_eq!(wafer_card_content_width(300.0), 274.0);
     }
 }

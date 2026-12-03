@@ -23,34 +23,42 @@ pub enum ParsedTargetSpec {
 
 /// Split arbitrary bulk text (newlines, commas, semicolons) into cleaned target specs.
 /// Supports optional `# comment` suffixes or `ip # label` annotations.
+///
+/// Everything after the first `#` on a line is the label of the last target before
+/// it (so `1.1.1.1 # edge, primary` stays one target); targets before the `#` may
+/// still be comma/semicolon separated.
 pub fn parse_bulk_specs(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        // If the line uses inline "target # label", keep it as one entry.
-        if trimmed.contains('#') && !trimmed.contains(',') && !trimmed.contains(';') {
-            out.push(trimmed.to_string());
-            continue;
-        }
-        for token in trimmed.split(|c| c == ',' || c == ';') {
-            let t = token.trim();
-            if !t.is_empty() && !t.starts_with('#') {
-                out.push(t.to_string());
+        let (targets_part, label) = match raw_line.split_once('#') {
+            Some((before, after)) => (before, after.trim()),
+            None => (raw_line, ""),
+        };
+        let mut tokens: Vec<String> = targets_part
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !label.is_empty() {
+            if let Some(last) = tokens.last_mut() {
+                last.push_str(" # ");
+                last.push_str(label);
             }
         }
+        out.extend(tokens);
     }
     out
 }
 
 /// Split optional inline label syntax like "1.1.1.1 # Cloudflare DNS" or "1.1.1.1 (Cloudflare)".
-fn split_spec_and_label(raw: &str) -> (&str, Option<String>) {
+/// Whitespace around a range dash or CIDR slash ("10.0.0.1 - 10.0.0.50") is part of the spec,
+/// not the start of a label.
+fn split_spec_and_label(raw: &str) -> (String, Option<String>) {
     let s = raw.trim();
-    if let Some(idx) = s.find('#') {
-        let spec = s[..idx].trim();
-        let lbl = s[idx + 1..].trim();
+    if let Some((spec_part, lbl)) = s.split_once('#') {
+        let (spec, _rest) = join_spec_tokens(spec_part);
+        let lbl = lbl.trim();
         return (
             spec,
             if lbl.is_empty() {
@@ -60,18 +68,65 @@ fn split_spec_and_label(raw: &str) -> (&str, Option<String>) {
             },
         );
     }
-    if let Some(idx) = s.find(' ') {
-        let spec = s[..idx].trim();
-        let rest = s[idx + 1..].trim().trim_matches(|c| c == '(' || c == ')');
-        if !rest.is_empty() {
-            return (spec, Some(rest.to_string()));
+    let (spec, rest) = join_spec_tokens(s);
+    let rest = rest.trim().trim_matches(|c| c == '(' || c == ')');
+    if rest.is_empty() {
+        (spec, None)
+    } else {
+        (spec, Some(rest.to_string()))
+    }
+}
+
+/// Take the first whitespace-separated token of `s` as the spec, gluing on following
+/// tokens while they continue a `-` range or `/` prefix (e.g. `10.0.0.1 - 50`,
+/// `10.0.0.0 /24`). The operand after the operator must start with a digit so labels
+/// such as `host -primary` are not swallowed. Returns (spec, remaining text).
+fn join_spec_tokens(s: &str) -> (String, &str) {
+    let s = s.trim();
+    let is_op = |c: char| c == '-' || c == '/';
+    let starts_digit = |t: &str| t.chars().next().is_some_and(|c| c.is_ascii_digit());
+
+    let mut rest = s;
+    let first_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let mut spec = rest[..first_end].to_string();
+    rest = rest[first_end..].trim_start();
+
+    loop {
+        let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok = &rest[..tok_end];
+        if tok.is_empty() {
+            break;
+        }
+        let after_tok = rest[tok_end..].trim_start();
+        let spec_ends_with_op = spec.ends_with(is_op);
+        if spec_ends_with_op && starts_digit(tok) {
+            // "10.0.0.1-" + "50"
+            spec.push_str(tok);
+            rest = after_tok;
+        } else if !spec_ends_with_op && tok.len() == 1 && tok.starts_with(is_op) {
+            // "10.0.0.1" + "-" + "50"
+            let next_end = after_tok.find(char::is_whitespace).unwrap_or(after_tok.len());
+            let next = &after_tok[..next_end];
+            if !starts_digit(next) {
+                break;
+            }
+            spec.push_str(tok);
+            spec.push_str(next);
+            rest = after_tok[next_end..].trim_start();
+        } else if !spec_ends_with_op && tok.starts_with(is_op) && starts_digit(&tok[1..]) {
+            // "10.0.0.1" + "-50"
+            spec.push_str(tok);
+            rest = after_tok;
+        } else {
+            break;
         }
     }
-    (s, None)
+    (spec, rest)
 }
 
 pub fn parse_target_spec(raw: &str, allow_dns: bool) -> Result<ParsedTargetSpec, String> {
-    let (spec, inline_label) = split_spec_and_label(raw);
+    let (spec_owned, inline_label) = split_spec_and_label(raw);
+    let spec = spec_owned.as_str();
     if spec.is_empty() {
         return Err("Empty target".to_string());
     }
@@ -186,7 +241,28 @@ pub fn parse_target_spec(raw: &str, allow_dns: bool) -> Result<ParsedTargetSpec,
     Err(format!("Could not parse or resolve '{}'", spec))
 }
 
+/// Record (once per profile) that the profile-wide host cap cut off further targets.
+fn report_truncation(
+    reported: &mut bool,
+    unresolved_specs: &mut Vec<(String, String)>,
+    group_name: &str,
+) {
+    if *reported {
+        return;
+    }
+    *reported = true;
+    unresolved_specs.push((
+        group_name.to_string(),
+        format!(
+            "Profile limit of {} hosts reached: kept the first {} targets; the rest of this group and any later groups were skipped",
+            MAX_HOSTS_PER_PROFILE, MAX_HOSTS_PER_PROFILE
+        ),
+    ));
+}
+
 /// Compile a Profile into deduplicated TargetEntries, /24 WaferBlocks, and EndpointCardGroups.
+/// Unparseable specs, endpoints already covered by an earlier target, and truncation at
+/// `MAX_HOSTS_PER_PROFILE` are reported in `unresolved_specs`.
 pub fn compile_profile(profile: &Profile, allow_dns: bool) -> CompiledProfile {
     let enabled_groups: Vec<_> = profile.groups.iter().filter(|g| g.enabled).collect();
     let mut group_meta = Vec::new();
@@ -195,6 +271,8 @@ pub fn compile_profile(profile: &Profile, allow_dns: bool) -> CompiledProfile {
     let mut endpoint_groups = Vec::new();
     let mut unresolved_specs = Vec::new();
     let mut seen_ips: HashSet<IpAddr> = HashSet::new();
+    let mut truncation_reported = false;
+    let mut needs_dns = false;
 
     for (g_idx, group) in enabled_groups.iter().enumerate() {
         group_meta.push((group.id.clone(), group.name.clone(), group.accent));
@@ -206,16 +284,24 @@ pub fn compile_profile(profile: &Profile, allow_dns: bool) -> CompiledProfile {
 
         for raw in &group.targets {
             if seen_ips.len() >= MAX_HOSTS_PER_PROFILE {
+                report_truncation(&mut truncation_reported, &mut unresolved_specs, &group.name);
                 break;
             }
             match parse_target_spec(raw, allow_dns) {
                 Ok(ParsedTargetSpec::CidrV4 { ips, .. })
                 | Ok(ParsedTargetSpec::RangeV4 { ips }) => {
                     for v4 in ips {
+                        let ip = IpAddr::V4(v4);
                         if seen_ips.len() >= MAX_HOSTS_PER_PROFILE {
+                            if !seen_ips.contains(&ip) {
+                                report_truncation(
+                                    &mut truncation_reported,
+                                    &mut unresolved_specs,
+                                    &group.name,
+                                );
+                            }
                             break;
                         }
-                        let ip = IpAddr::V4(v4);
                         if seen_ips.insert(ip) {
                             let o = v4.octets();
                             let mask = wafer_map.entry([o[0], o[1], o[2]]).or_insert([false; 256]);
@@ -228,9 +314,21 @@ pub fn compile_profile(profile: &Profile, allow_dns: bool) -> CompiledProfile {
                     if seen_ips.insert(ip) {
                         group_endpoints.push(ip);
                         group_targets.push((ip, true, label));
+                    } else {
+                        unresolved_specs.push((
+                            group.name.clone(),
+                            format!(
+                                "Endpoint {} ('{}') skipped: already covered by an earlier target in this profile",
+                                ip,
+                                raw.trim()
+                            ),
+                        ));
                     }
                 }
                 Err(err) => {
+                    if !allow_dns && looks_like_hostname(&split_spec_and_label(raw).0) {
+                        needs_dns = true;
+                    }
                     unresolved_specs.push((group.name.clone(), err));
                 }
             }
@@ -284,7 +382,20 @@ pub fn compile_profile(profile: &Profile, allow_dns: bool) -> CompiledProfile {
         wafers,
         endpoint_groups,
         unresolved_specs,
+        needs_dns,
     }
+}
+
+/// True for specs that could be a DNS name (letters, digits, `-`, `_`, `.`, with at least
+/// one letter), i.e. ones a DNS-enabled compile might resolve. Malformed CIDRs and ranges
+/// (no letters, or containing `/`) never qualify.
+pub fn looks_like_hostname(spec: &str) -> bool {
+    !spec.is_empty()
+        && spec.len() <= 253
+        && spec.chars().any(|c| c.is_ascii_alphabetic())
+        && spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
 #[cfg(test)]
@@ -367,5 +478,182 @@ mod tests {
         assert_eq!(compiled.endpoint_groups.len(), 1);
         assert_eq!(compiled.endpoint_groups[0].ips.len(), 2);
         assert_eq!(compiled.targets.len(), 510 + 2);
+        assert!(compiled.unresolved_specs.is_empty());
+    }
+
+    fn group(id: &str, targets: &[&str]) -> NetworkGroup {
+        NetworkGroup {
+            id: id.into(),
+            name: id.to_uppercase(),
+            accent: GroupAccent::Cyan,
+            enabled: true,
+            targets: targets.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn profile(groups: Vec<NetworkGroup>) -> Profile {
+        Profile {
+            id: "p".into(),
+            name: "P".into(),
+            description: String::new(),
+            groups,
+        }
+    }
+
+    fn range_len(spec: &str) -> usize {
+        match parse_target_spec(spec, false) {
+            Ok(ParsedTargetSpec::RangeV4 { ips }) => ips.len(),
+            other => panic!("expected range for {:?}, got {:?}", spec, other),
+        }
+    }
+
+    #[test]
+    fn parses_ranges_with_spaces_around_dash() {
+        assert_eq!(range_len("10.0.0.1 - 10.0.0.50"), 50);
+        assert_eq!(range_len("10.0.0.1 -10.0.0.50"), 50);
+        assert_eq!(range_len("10.0.0.1- 10.0.0.50"), 50);
+        assert_eq!(range_len("10.0.0.1 - 50"), 50);
+        assert_eq!(range_len("10.0.0.1-50"), 50);
+        assert_eq!(range_len("10.0.0.1 - 10.0.0.50 # lab"), 50);
+        assert_eq!(range_len("  10.0.0.1  -  10.0.0.50  "), 50);
+
+        match parse_target_spec("192.168.10.0 / 24", false).unwrap() {
+            ParsedTargetSpec::CidrV4 { ips } => assert_eq!(ips.len(), 254),
+            other => panic!("expected cidr, got {:?}", other),
+        }
+
+        // Labels still work for single IPs, including ones beginning with a dash.
+        match parse_target_spec("1.1.1.1 (Cloudflare)", false).unwrap() {
+            ParsedTargetSpec::Single { label, .. } => assert_eq!(label.as_deref(), Some("Cloudflare")),
+            other => panic!("expected single, got {:?}", other),
+        }
+        match parse_target_spec("1.1.1.1 - primary", false).unwrap() {
+            ParsedTargetSpec::Single { label, .. } => assert_eq!(label.as_deref(), Some("- primary")),
+            other => panic!("expected single, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn bulk_specs_keep_label_text_after_hash() {
+        assert_eq!(
+            parse_bulk_specs("1.1.1.1 # edge, primary"),
+            vec!["1.1.1.1 # edge, primary".to_string()]
+        );
+        assert_eq!(
+            parse_bulk_specs("8.8.8.8, 1.1.1.1 # edge; primary, backup\n9.9.9.9;10.0.0.0/24\n# comment, line\n\n"),
+            vec![
+                "8.8.8.8".to_string(),
+                "1.1.1.1 # edge; primary, backup".to_string(),
+                "9.9.9.9".to_string(),
+                "10.0.0.0/24".to_string(),
+            ]
+        );
+        assert_eq!(parse_bulk_specs("1.1.1.1 #  "), vec!["1.1.1.1".to_string()]);
+
+        let specs = parse_bulk_specs("1.1.1.1 # edge, primary");
+        match parse_target_spec(&specs[0], false).unwrap() {
+            ParsedTargetSpec::Single { label, .. } => {
+                assert_eq!(label.as_deref(), Some("edge, primary"))
+            }
+            other => panic!("expected single, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn compile_reports_endpoint_already_covered() {
+        let compiled = compile_profile(
+            &profile(vec![
+                group("lan", &["192.168.1.0/24"]),
+                group("core", &["192.168.1.1 # router", "192.168.2.1"]),
+            ]),
+            false,
+        );
+        // Dedup behaviour unchanged: the IP stays with the CIDR that claimed it first.
+        assert_eq!(compiled.targets.len(), 254 + 1);
+        assert_eq!(compiled.endpoint_groups.len(), 1);
+        assert_eq!(compiled.endpoint_groups[0].ips.len(), 1);
+
+        assert_eq!(compiled.unresolved_specs.len(), 1);
+        let (grp, msg) = &compiled.unresolved_specs[0];
+        assert_eq!(grp, "CORE");
+        assert!(msg.contains("192.168.1.1"), "msg: {}", msg);
+        assert!(msg.contains("already covered"), "msg: {}", msg);
+    }
+
+    #[test]
+    fn compile_reports_profile_truncation_once() {
+        // Each /20 yields 4094 hosts; three of them exceed the 8192 profile cap.
+        let compiled = compile_profile(
+            &profile(vec![
+                group("a", &["10.0.0.0/20"]),
+                group("b", &["10.0.16.0/20"]),
+                group("c", &["10.0.32.0/20", "10.0.48.1"]),
+                group("d", &["10.0.64.0/24"]),
+            ]),
+            false,
+        );
+        assert_eq!(compiled.targets.len(), MAX_HOSTS_PER_PROFILE);
+        assert_eq!(compiled.unresolved_specs.len(), 1, "{:?}", compiled.unresolved_specs);
+        let (grp, msg) = &compiled.unresolved_specs[0];
+        assert_eq!(grp, "C");
+        assert!(msg.contains(&format!("kept the first {}", MAX_HOSTS_PER_PROFILE)), "msg: {}", msg);
+    }
+
+    #[test]
+    fn compile_exactly_at_cap_reports_nothing() {
+        // 4094 + 4094 + 4 = 8192 exactly: nothing was dropped.
+        let compiled = compile_profile(
+            &profile(vec![
+                group("a", &["10.0.0.0/20"]),
+                group("b", &["10.0.16.0/20", "10.0.32.1-4"]),
+            ]),
+            false,
+        );
+        assert_eq!(compiled.targets.len(), MAX_HOSTS_PER_PROFILE);
+        assert!(compiled.unresolved_specs.is_empty(), "{:?}", compiled.unresolved_specs);
+    }
+
+    #[test]
+    fn non_dns_compile_flags_hostname_specs_only() {
+        // IPs, CIDRs and ranges never need DNS.
+        let plain = compile_profile(
+            &profile(vec![group("a", &["192.168.1.0/24", "10.0.0.1-5", "1.1.1.1 # Cloudflare", "fe80::1"])]),
+            false,
+        );
+        assert!(!plain.needs_dns);
+
+        // Malformed numeric specs are reported but are not hostnames.
+        let malformed = compile_profile(
+            &profile(vec![group("a", &["10.0.0.0/33", "10.0.0.300", "192.168.1.10-300"])]),
+            false,
+        );
+        assert!(!malformed.needs_dns);
+        assert_eq!(malformed.unresolved_specs.len(), 3, "{:?}", malformed.unresolved_specs);
+
+        // A hostname (with or without a label) needs the DNS follow-up.
+        let named = compile_profile(
+            &profile(vec![group("a", &["1.1.1.1", "dns.quad9.net # Quad9"])]),
+            false,
+        );
+        assert!(named.needs_dns);
+        assert_eq!(named.targets.len(), 1);
+
+        // Hostnames in disabled groups are not compiled at all.
+        let mut disabled = group("b", &["nas.local"]);
+        disabled.enabled = false;
+        let off = compile_profile(&profile(vec![group("a", &["1.1.1.1"]), disabled]), false);
+        assert!(!off.needs_dns);
+    }
+
+    #[test]
+    fn hostname_heuristic() {
+        assert!(looks_like_hostname("nas.local"));
+        assert!(looks_like_hostname("my-printer"));
+        assert!(looks_like_hostname("dns.quad9.net"));
+        assert!(!looks_like_hostname(""));
+        assert!(!looks_like_hostname("10.0.0.300"));
+        assert!(!looks_like_hostname("10.0.0.0/33"));
+        assert!(!looks_like_hostname("bad host"));
+        assert!(!looks_like_hostname("http://example.com"));
     }
 }

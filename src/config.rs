@@ -3,6 +3,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Highest `schema_version` this build understands. Files with a newer version are
+/// backed up rather than loaded (and possibly overwritten with lossy data).
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone)]
 pub struct ConfigStorage {
@@ -102,7 +107,7 @@ pub fn build_starter_config() -> AppConfig {
     };
 
     AppConfig {
-        schema_version: 1,
+        schema_version: SUPPORTED_SCHEMA_VERSION,
         theme: ThemeMode::Obsidian,
         lens: LensMode::Split,
         active_profile_id: starter_profile.id.clone(),
@@ -110,6 +115,7 @@ pub fn build_starter_config() -> AppConfig {
         background_sweep_secs: 45,
         profiles: vec![starter_profile, multi_vlan_template],
         annotations: HashMap::new(),
+        service_scan: true,
     }
 }
 
@@ -181,23 +187,150 @@ fn fallback_os_config_path() -> PathBuf {
     PathBuf::from("sling.json")
 }
 
-pub fn load_or_create_config(storage: &ConfigStorage) -> (AppConfig, bool) {
-    if storage.path.exists() {
-        if let Ok(raw) = fs::read_to_string(&storage.path) {
-            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+/// Result of [`load_or_create_config`].
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    /// The config is the built-in starter config rather than one loaded from disk.
+    /// (Not used by the GUI today; kept for callers and tests.)
+    #[allow(dead_code)]
+    pub created_starter: bool,
+    /// Human-readable message when an existing file could not be used (unreadable,
+    /// unparsable, or written by a newer Sling) or the starter config could not be written.
+    pub warning: Option<String>,
+    /// The existing file could not be parsed *and* could not be backed up, so it was left
+    /// untouched. Writing the config would destroy it; callers must not save in this state.
+    pub saving_blocked: bool,
+}
+
+/// Load the config at `storage.path`, creating a starter config when none exists.
+///
+/// When an existing file cannot be used, the original is moved/copied to
+/// `<name>.bak-<unix secs>` before anything is written; if no backup can be made the
+/// original is left untouched, the starter config is returned in memory only and
+/// `saving_blocked` is set.
+pub fn load_or_create_config(storage: &ConfigStorage) -> LoadedConfig {
+    load_or_create_config_with(storage, backup_existing_file)
+}
+
+fn load_or_create_config_with(
+    storage: &ConfigStorage,
+    backup: impl Fn(&Path) -> Result<PathBuf, String>,
+) -> LoadedConfig {
+    let path = &storage.path;
+    if !path.exists() {
+        let cfg = build_starter_config();
+        let warning = save_config(storage, &cfg)
+            .err()
+            .map(|e| format!("Could not write starter config to {}: {}", path.display(), e));
+        return LoadedConfig {
+            config: cfg,
+            created_starter: true,
+            warning,
+            saving_blocked: false,
+        };
+    }
+
+    let problem = match fs::read_to_string(path) {
+        Err(e) => format!("could not be read ({})", e),
+        Ok(raw) => match parse_config(&raw) {
+            Ok(mut cfg) => {
                 if cfg.profiles.is_empty() {
                     cfg = build_starter_config();
                 }
                 if !cfg.profiles.iter().any(|p| p.id == cfg.active_profile_id) {
                     cfg.active_profile_id = cfg.profiles[0].id.clone();
                 }
-                return (cfg, false);
+                return LoadedConfig {
+                    config: cfg,
+                    created_starter: false,
+                    warning: None,
+                    saving_blocked: false,
+                };
             }
+            Err(reason) => reason,
+        },
+    };
+
+    let cfg = build_starter_config();
+    let mut saving_blocked = false;
+    let warning = match backup(path) {
+        Ok(backup) => match save_config(storage, &cfg) {
+            Ok(()) => format!(
+                "Config {} {}. It was backed up to {} and a fresh starter config was created.",
+                path.display(),
+                problem,
+                backup.display()
+            ),
+            Err(e) => format!(
+                "Config {} {}. It was backed up to {}, but writing a fresh starter config failed: {}",
+                path.display(),
+                problem,
+                backup.display(),
+                e
+            ),
+        },
+        Err(e) => {
+            saving_blocked = true;
+            format!(
+                "Config {} {}, and it could not be backed up ({}). The file was left untouched; \
+                 a starter config is in use for this session only.",
+                path.display(),
+                problem,
+                e
+            )
+        }
+    };
+    LoadedConfig {
+        config: cfg,
+        created_starter: true,
+        warning: Some(warning),
+        saving_blocked,
+    }
+}
+
+/// Parse config JSON, rejecting files written by a newer schema version.
+fn parse_config(raw: &str) -> Result<AppConfig, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("could not be parsed ({})", e))?;
+    if let Some(ver) = value.get("schema_version").and_then(|v| v.as_u64()) {
+        if ver > SUPPORTED_SCHEMA_VERSION as u64 {
+            return Err(format!(
+                "uses schema version {}, newer than the supported version {}",
+                ver, SUPPORTED_SCHEMA_VERSION
+            ));
         }
     }
-    let cfg = build_starter_config();
-    let _ = save_config(storage, &cfg);
-    (cfg, true)
+    serde_json::from_value::<AppConfig>(value).map_err(|e| format!("could not be parsed ({})", e))
+}
+
+/// Move (or, failing that, copy) `path` to `<name>.bak-<unix secs>` and return the backup path.
+fn backup_existing_file(path: &Path) -> Result<PathBuf, String> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sling.json".to_string());
+    let base = format!("{}.bak-{}", file_name, secs);
+    let mut backup = path.with_file_name(&base);
+    let mut n = 1u32;
+    while backup.exists() {
+        backup = path.with_file_name(format!("{}-{}", base, n));
+        n += 1;
+    }
+    match fs::rename(path, &backup) {
+        Ok(()) => Ok(backup),
+        Err(rename_err) => match fs::copy(path, &backup) {
+            Ok(_) => Ok(backup),
+            Err(copy_err) => Err(format!(
+                "rename failed: {}; copy failed: {}",
+                rename_err, copy_err
+            )),
+        },
+    }
 }
 
 pub fn save_config(storage: &ConfigStorage, cfg: &AppConfig) -> Result<(), String> {
@@ -210,7 +343,7 @@ pub fn save_config(storage: &ConfigStorage, cfg: &AppConfig) -> Result<(), Strin
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
     let tmp = storage.path.with_extension("json.tmp");
     fs::write(&tmp, &json).map_err(|e| format!("Failed writing {}: {}", tmp.display(), e))?;
-    if let Err(_) = fs::rename(&tmp, &storage.path) {
+    if fs::rename(&tmp, &storage.path).is_err() {
         fs::write(&storage.path, &json)
             .map_err(|e| format!("Failed writing {}: {}", storage.path.display(), e))?;
         let _ = fs::remove_file(&tmp);
@@ -229,5 +362,153 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.active_profile_id, cfg.active_profile_id);
         assert!(parsed.profiles.len() >= 2);
+    }
+
+    /// Unique scratch directory under the system temp dir, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "sling-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                nanos
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn backups_in(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("sling.json.bak-"))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    fn storage_in(dir: &Path) -> ConfigStorage {
+        ConfigStorage {
+            path: dir.join("sling.json"),
+            is_portable_sidecar: true,
+        }
+    }
+
+    #[test]
+    fn missing_config_creates_starter_without_warning() {
+        let tmp = TempDir::new("missing");
+        let storage = storage_in(&tmp.0);
+        let LoadedConfig { config: cfg, created_starter: created, warning, saving_blocked } = load_or_create_config(&storage);
+        assert!(!saving_blocked);
+        assert!(created);
+        assert!(warning.is_none());
+        assert!(storage.path.exists());
+        assert!(backups_in(&tmp.0).is_empty());
+        let LoadedConfig { config: reloaded, created_starter: created2, warning: warning2, .. } = load_or_create_config(&storage);
+        assert!(!created2);
+        assert!(warning2.is_none());
+        assert_eq!(reloaded.active_profile_id, cfg.active_profile_id);
+    }
+
+    #[test]
+    fn corrupted_config_is_backed_up_before_overwrite() {
+        let tmp = TempDir::new("corrupt");
+        let storage = storage_in(&tmp.0);
+        let original: &[u8] = b"{ \"profiles\": [ this is not json \xff";
+        fs::write(&storage.path, original).unwrap();
+
+        let LoadedConfig { config: cfg, created_starter: created, warning, saving_blocked } = load_or_create_config(&storage);
+        assert!(!saving_blocked);
+        assert!(created);
+        let warning = warning.expect("expected a warning for a corrupt config");
+        assert!(warning.contains("backed up"), "warning: {}", warning);
+
+        let backups = backups_in(&tmp.0);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), original);
+
+        // The original path now holds a valid starter config.
+        let written: AppConfig =
+            serde_json::from_str(&fs::read_to_string(&storage.path).unwrap()).unwrap();
+        assert_eq!(written.active_profile_id, cfg.active_profile_id);
+    }
+
+    #[test]
+    fn newer_schema_version_is_backed_up_not_loaded() {
+        let tmp = TempDir::new("newer");
+        let storage = storage_in(&tmp.0);
+        let mut future = build_starter_config();
+        future.schema_version = SUPPORTED_SCHEMA_VERSION + 1;
+        future.profiles[0].name = "From The Future".to_string();
+        let original = serde_json::to_string_pretty(&future).unwrap();
+        fs::write(&storage.path, &original).unwrap();
+
+        let LoadedConfig { config: cfg, created_starter: created, warning, saving_blocked } = load_or_create_config(&storage);
+        assert!(!saving_blocked);
+        assert!(created);
+        assert_eq!(cfg.schema_version, SUPPORTED_SCHEMA_VERSION);
+        assert!(cfg.profiles.iter().all(|p| p.name != "From The Future"));
+        let warning = warning.expect("expected a warning for a newer schema");
+        assert!(warning.contains("schema version"), "warning: {}", warning);
+
+        let backups = backups_in(&tmp.0);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn unparseable_config_that_cannot_be_backed_up_blocks_saving() {
+        let tmp = TempDir::new("nobackup");
+        let storage = storage_in(&tmp.0);
+        let original = "{ definitely not json";
+        fs::write(&storage.path, original).unwrap();
+
+        let loaded = load_or_create_config_with(&storage, |_| Err("read-only volume".to_string()));
+        assert!(loaded.saving_blocked);
+        assert!(loaded.created_starter);
+        let warning = loaded.warning.expect("expected a warning");
+        assert!(warning.contains("could not be backed up"), "warning: {}", warning);
+        // The original file is untouched and nothing else was written.
+        assert_eq!(fs::read_to_string(&storage.path).unwrap(), original);
+        assert!(backups_in(&tmp.0).is_empty());
+    }
+
+    #[test]
+    fn bad_annotation_key_does_not_trigger_backup_and_reset() {
+        let tmp = TempDir::new("badkey");
+        let storage = storage_in(&tmp.0);
+        let mut cfg = build_starter_config();
+        cfg.profiles[0].name = "Mine".to_string();
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        value["annotations"] = serde_json::json!({
+            "nonsense": {"alias": "x"},
+            "192.168.1.20": {"alias": "nas", "pinned": true}
+        });
+        fs::write(&storage.path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let loaded = load_or_create_config(&storage);
+        assert!(!loaded.created_starter);
+        assert!(!loaded.saving_blocked);
+        assert!(loaded.warning.is_none());
+        assert!(backups_in(&tmp.0).is_empty());
+        assert_eq!(loaded.config.profiles[0].name, "Mine");
+        assert_eq!(loaded.config.annotations.len(), 1);
+        let nas: IpAddr = "192.168.1.20".parse().unwrap();
+        assert_eq!(loaded.config.annotations[&nas].alias.as_deref(), Some("nas"));
     }
 }

@@ -10,15 +10,110 @@ use std::net::IpAddr;
 pub enum InspectorAction {
     None,
     Close,
+    /// The pin toggle changed; persist immediately.
     AnnotationChanged,
     CopiedToast(String),
+}
+
+/// Normalize a raw alias edit buffer into the value stored in the annotation map.
+pub fn normalize_alias(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Write an alias into the annotation map without creating empty entries needlessly.
+fn store_alias(annotations: &mut HashMap<IpAddr, HostAnnotation>, ip: IpAddr, alias: Option<String>) {
+    match annotations.get_mut(&ip) {
+        Some(entry) => entry.alias = alias,
+        None => {
+            if let Some(a) = alias {
+                annotations.insert(
+                    ip,
+                    HostAnnotation {
+                        alias: Some(a),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Persistent edit buffer for the inspector's alias field. It lives across frames (owned by
+/// `SlingApp`) so spaces typed by the user survive while editing; the trimmed value is
+/// written to the annotation map on every change but persisted to disk only on commit.
+#[derive(Default)]
+pub struct AliasEditState {
+    /// Host whose alias the buffer currently holds.
+    ip: Option<IpAddr>,
+    buf: String,
+    /// The buffer was edited since it was last seeded or committed.
+    dirty: bool,
+    /// A commit happened and the config file has not been written since.
+    persist_pending: bool,
+}
+
+impl AliasEditState {
+    /// Re-target the buffer at `selected` (re-seeding it from the stored annotation). If the
+    /// selection changed while an edit was pending, that edit is committed first.
+    pub fn sync_selection(
+        &mut self,
+        selected: Option<IpAddr>,
+        annotations: &mut HashMap<IpAddr, HostAnnotation>,
+    ) {
+        if self.ip == selected {
+            return;
+        }
+        self.commit(annotations);
+        self.ip = selected;
+        self.buf = selected
+            .and_then(|ip| annotations.get(&ip))
+            .and_then(|a| a.alias.clone())
+            .unwrap_or_default();
+        self.dirty = false;
+    }
+
+    /// Record an edit of the buffer: mark dirty and mirror the trimmed value in memory.
+    fn edited(&mut self, annotations: &mut HashMap<IpAddr, HostAnnotation>) {
+        self.dirty = true;
+        if let Some(ip) = self.ip {
+            store_alias(annotations, ip, normalize_alias(&self.buf));
+        }
+    }
+
+    /// Commit a pending edit: store the trimmed alias, normalize the buffer and request a
+    /// config write. Returns true if there was something to commit.
+    pub fn commit(&mut self, annotations: &mut HashMap<IpAddr, HostAnnotation>) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        self.dirty = false;
+        let Some(ip) = self.ip else {
+            return false;
+        };
+        let alias = normalize_alias(&self.buf);
+        self.buf = alias.clone().unwrap_or_default();
+        store_alias(annotations, ip, alias);
+        self.persist_pending = true;
+        true
+    }
+
+    /// Returns true (once) if a committed alias still needs to be written to the config file.
+    pub fn take_persist_request(&mut self) -> bool {
+        std::mem::take(&mut self.persist_pending)
+    }
 }
 
 pub fn render_inspector_panel(
     ui: &mut egui::Ui,
     ip: IpAddr,
     snap: &EngineSnapshot,
-    annotations: &mut HashMap<String, HostAnnotation>,
+    annotations: &mut HashMap<IpAddr, HostAnnotation>,
+    alias_edit: &mut AliasEditState,
     p: &Palette,
 ) -> InspectorAction {
     let mut action = InspectorAction::None;
@@ -31,6 +126,10 @@ pub fn render_inspector_panel(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Keep a gutter on the right for the floating scroll bar.
+            ui.set_max_width((ui.available_width() - INSPECTOR_SCROLL_GUTTER).max(0.0));
+            // The panel has a fixed width; size every row from it so nothing grows past the edge.
+            let full_w = ui.available_width();
             ui.add_space(2.0);
 
             // Header identity row
@@ -84,7 +183,7 @@ pub fn render_inspector_panel(
                         action = InspectorAction::Close;
                     }
 
-                    let pinned = annotations.get(&key).map(|a| a.pinned).unwrap_or(false);
+                    let pinned = annotations.get(&ip).map(|a| a.pinned).unwrap_or(false);
                     let pin_btn = ui
                         .add(
                             egui::Button::new(
@@ -96,7 +195,7 @@ pub fn render_inspector_panel(
                         )
                         .on_hover_text("Pin host on Radar & Wafer");
                     if pin_btn.clicked() {
-                        let entry = annotations.entry(key.clone()).or_default();
+                        let entry = annotations.entry(ip).or_default();
                         entry.pinned = !entry.pinned;
                         action = InspectorAction::AnnotationChanged;
                     }
@@ -105,22 +204,19 @@ pub fn render_inspector_panel(
 
             ui.add_space(10.0);
 
-            // Inline custom alias input
-            let mut alias_buf = annotations
-                .get(&key)
-                .and_then(|a| a.alias.clone())
-                .unwrap_or_default();
+            // Inline custom alias input: persistent buffer, written to disk on Enter / focus loss
+            alias_edit.sync_selection(Some(ip), annotations);
             let resp = ui.add_sized(
                 [ui.available_width(), 26.0],
-                egui::TextEdit::singleline(&mut alias_buf)
+                egui::TextEdit::singleline(&mut alias_edit.buf)
                     .hint_text("Add custom nickname / alias...")
                     .font(sans(11.5)),
             );
             if resp.changed() {
-                let entry = annotations.entry(key.clone()).or_default();
-                let trimmed = alias_buf.trim().to_string();
-                entry.alias = if trimmed.is_empty() { None } else { Some(trimmed) };
-                action = InspectorAction::AnnotationChanged;
+                alias_edit.edited(annotations);
+            }
+            if resp.lost_focus() {
+                alias_edit.commit(annotations);
             }
 
             ui.add_space(12.0);
@@ -160,9 +256,9 @@ pub fn render_inspector_panel(
             ui.add_space(10.0);
 
             // 2x2 Precision Telemetry Stat Tiles
-            let tile_w = (ui.available_width() - 8.0) * 0.5;
+            let tile_w = row_item_width(full_w, 2, ROW_GAP);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
                 metric_tile(ui, tile_w, "LAST RTT", &format_rtt(host.last_rtt_ms), col, p);
                 metric_tile(
                     ui,
@@ -175,7 +271,7 @@ pub fn render_inspector_panel(
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
                 let minmax = match (host.min_rtt_ms, host.max_rtt_ms) {
                     (Some(lo), Some(hi)) => format!("{} / {}", format_rtt(Some(lo)), format_rtt(Some(hi))),
                     _ => "-- / --".to_string(),
@@ -202,6 +298,7 @@ pub fn render_inspector_panel(
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_width(frame_content_width(full_w, CARD_MARGIN));
                     ui.label(
                         egui::RichText::new("HOST INTELLIGENCE")
                             .font(mono(9.5))
@@ -250,6 +347,7 @@ pub fn render_inspector_panel(
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_width(frame_content_width(full_w, CARD_MARGIN));
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("DETECTED SERVICES")
@@ -263,7 +361,9 @@ pub fn render_inspector_panel(
                     ui.add_space(6.0);
                     if host.open_ports.is_empty() {
                         ui.label(
-                            egui::RichText::new(if host.enriched {
+                            egui::RichText::new(if host.enriched && !snap.service_scan {
+                                "Service scan disabled in config"
+                            } else if host.enriched {
                                 "No signature ports open"
                             } else {
                                 "Pending first echo reply"
@@ -296,7 +396,8 @@ pub fn render_inspector_panel(
 
             // Quick Actions Row
             ui.horizontal(|ui| {
-                let half = (ui.available_width() - 8.0) * 0.5;
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
+                let half = row_item_width(full_w, 2, ROW_GAP);
                 if ui
                     .add_sized(
                         [half, 28.0],
@@ -329,17 +430,49 @@ pub fn render_inspector_panel(
     action
 }
 
+/// Space kept free right of the inspector content for the floating scroll bar (6 px wide,
+/// see `apply_egui_theme`); taken out of the panel's right margin.
+pub const INSPECTOR_SCROLL_GUTTER: f32 = 10.0;
+
+/// Horizontal gap between side-by-side tiles and buttons.
+const ROW_GAP: f32 = 8.0;
+/// Inner margin of the inspector cards (each side).
+const CARD_MARGIN: f32 = 10.0;
+/// Horizontal inner margin of a metric tile (each side).
+const TILE_MARGIN_X: f32 = 9.0;
+/// Stroke width of cards and tiles; egui 0.31 counts it in the frame's outer size.
+const FRAME_STROKE: f32 = 1.0;
+
+/// Width of each of `n` equal items laid out in a row of `avail` px with `gap` between them,
+/// rounded down to whole pixels so the row never exceeds `avail`.
+fn row_item_width(avail: f32, n: usize, gap: f32) -> f32 {
+    let n = n.max(1);
+    ((avail - (n - 1) as f32 * gap) / n as f32).floor().max(0.0)
+}
+
+/// Content width of a frame with horizontal inner margin `margin_x` and a `FRAME_STROKE`
+/// border whose outer width must be `outer_w`.
+fn frame_content_width(outer_w: f32, margin_x: f32) -> f32 {
+    (outer_w - 2.0 * (margin_x + FRAME_STROKE)).max(0.0)
+}
+
 fn metric_tile(ui: &mut egui::Ui, width: f32, label: &str, value: &str, val_color: Color32, p: &Palette) {
     egui::Frame::new()
         .fill(p.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, p.border))
+        .stroke(Stroke::new(FRAME_STROKE, p.border))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(9, 7))
+        .inner_margin(egui::Margin::symmetric(TILE_MARGIN_X as i8, 7))
         .show(ui, |ui| {
-            ui.set_width((width - 20.0).max(80.0));
-            ui.label(egui::RichText::new(label).font(mono(8.8)).color(p.text_muted));
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(value).font(mono(12.5)).strong().color(val_color));
+            ui.set_width(frame_content_width(width, TILE_MARGIN_X));
+            // The row is horizontal; stack label over value inside the tile.
+            ui.vertical(|ui| {
+                ui.add(egui::Label::new(egui::RichText::new(label).font(mono(8.8)).color(p.text_muted)).truncate());
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(value).font(mono(12.5)).strong().color(val_color))
+                        .truncate(),
+                );
+            });
         });
 }
 
@@ -495,4 +628,107 @@ fn paint_curve_segment(painter: &egui::Painter, pts: &[Pos2], baseline_y: f32, c
         painter.add(egui::Shape::convex_polygon(poly, fill, Stroke::NONE));
     }
     painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(1.75_f32, col)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn row_items_fill_without_overflow() {
+        for avail in [0.0, 50.0, 287.0, 288.0, 289.5, 400.0] {
+            for n in 1..=4 {
+                let w = row_item_width(avail, n, ROW_GAP);
+                assert!(w >= 0.0);
+                let total = n as f32 * w + (n - 1) as f32 * ROW_GAP;
+                if avail >= (n - 1) as f32 * ROW_GAP {
+                    assert!(total <= avail, "avail={avail} n={n}");
+                    assert!(avail - total < n as f32, "avail={avail} n={n}: slack too big");
+                }
+            }
+        }
+        assert_eq!(row_item_width(288.0, 2, 8.0), 140.0);
+        assert_eq!(row_item_width(100.0, 0, 8.0), 100.0);
+    }
+
+    #[test]
+    fn frame_content_plus_chrome_is_outer_width() {
+        let outer = row_item_width(288.0, 2, ROW_GAP);
+        let content = frame_content_width(outer, TILE_MARGIN_X);
+        assert_eq!(content + 2.0 * TILE_MARGIN_X + 2.0 * FRAME_STROKE, outer);
+        assert_eq!(frame_content_width(288.0, CARD_MARGIN), 266.0);
+        assert_eq!(frame_content_width(5.0, CARD_MARGIN), 0.0);
+    }
+
+    #[test]
+    fn normalize_alias_trims_and_empties_to_none() {
+        assert_eq!(normalize_alias("  "), None);
+        assert_eq!(normalize_alias(""), None);
+        assert_eq!(normalize_alias(" core switch "), Some("core switch".to_string()));
+    }
+
+    #[test]
+    fn alias_buffer_keeps_spaces_until_commit() {
+        let mut ann = HashMap::new();
+        let mut st = AliasEditState::default();
+        st.sync_selection(Some(ip("10.0.0.1")), &mut ann);
+        st.buf = "core ".to_string();
+        st.edited(&mut ann);
+        // Buffer keeps the trailing space; in-memory value is trimmed; nothing persisted yet.
+        assert_eq!(st.buf, "core ");
+        assert_eq!(ann[&ip("10.0.0.1")].alias.as_deref(), Some("core"));
+        assert!(!st.take_persist_request());
+        st.buf = "core switch ".to_string();
+        st.edited(&mut ann);
+        assert!(st.commit(&mut ann));
+        assert_eq!(st.buf, "core switch");
+        assert_eq!(ann[&ip("10.0.0.1")].alias.as_deref(), Some("core switch"));
+        assert!(st.take_persist_request());
+        assert!(!st.take_persist_request());
+        // Committing again without edits does nothing.
+        assert!(!st.commit(&mut ann));
+    }
+
+    #[test]
+    fn alias_selection_change_commits_pending_edit_and_reseeds() {
+        let mut ann = HashMap::new();
+        ann.insert(
+            ip("10.0.0.2"),
+            HostAnnotation {
+                alias: Some("printer".into()),
+                pinned: true,
+            },
+        );
+        let mut st = AliasEditState::default();
+        st.sync_selection(Some(ip("10.0.0.1")), &mut ann);
+        assert_eq!(st.buf, "");
+        st.buf = "nas box  ".to_string();
+        st.edited(&mut ann);
+        st.sync_selection(Some(ip("10.0.0.2")), &mut ann);
+        assert_eq!(ann[&ip("10.0.0.1")].alias.as_deref(), Some("nas box"));
+        assert!(st.take_persist_request());
+        assert_eq!(st.buf, "printer");
+        // Clearing the alias keeps the pin and stores None; closing the inspector commits.
+        st.buf = "   ".to_string();
+        st.edited(&mut ann);
+        st.sync_selection(None, &mut ann);
+        assert_eq!(ann[&ip("10.0.0.2")].alias, None);
+        assert!(ann[&ip("10.0.0.2")].pinned);
+        assert!(st.take_persist_request());
+    }
+
+    #[test]
+    fn alias_empty_edit_does_not_create_entry() {
+        let mut ann = HashMap::new();
+        let mut st = AliasEditState::default();
+        st.sync_selection(Some(ip("10.0.0.3")), &mut ann);
+        st.buf = " ".to_string();
+        st.edited(&mut ann);
+        st.commit(&mut ann);
+        assert!(ann.is_empty());
+    }
 }

@@ -1,41 +1,32 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Instant;
 
 pub const RTT_HISTORY_LEN: usize = 96;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LensMode {
+    #[default]
     Split,
     Radar,
     Wafers,
     Table,
 }
 
-impl Default for LensMode {
-    fn default() -> Self {
-        Self::Split
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
+    #[default]
     Obsidian,
     Daylight,
 }
 
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Obsidian
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupAccent {
+    #[default]
     Cyan,
     Emerald,
     Violet,
@@ -63,12 +54,6 @@ impl GroupAccent {
             GroupAccent::Rose => [244, 63, 94],
             GroupAccent::Blue => [59, 130, 246],
         }
-    }
-}
-
-impl Default for GroupAccent {
-    fn default() -> Self {
-        Self::Cyan
     }
 }
 
@@ -122,8 +107,27 @@ pub struct AppConfig {
     pub background_sweep_secs: u64,
     #[serde(default)]
     pub profiles: Vec<Profile>,
-    #[serde(default)]
-    pub annotations: HashMap<String, HostAnnotation>,
+    /// Per-host aliases / pins. Stored on disk as a JSON object keyed by the IP's string form;
+    /// keys that do not parse as an IP address are skipped on load instead of failing the file.
+    #[serde(default, deserialize_with = "deserialize_annotations")]
+    pub annotations: HashMap<IpAddr, HostAnnotation>,
+    /// Probe a handful of well-known TCP ports on discovered hosts to infer device badges.
+    /// Hostname / MAC / vendor discovery runs regardless.
+    #[serde(default = "default_true")]
+    pub service_scan: bool,
+}
+
+/// Deserialize the annotation map, dropping entries whose key is not a valid IP address so a
+/// single bad key never makes the whole config unloadable.
+fn deserialize_annotations<'de, D>(deserializer: D) -> Result<HashMap<IpAddr, HostAnnotation>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = HashMap::<String, HostAnnotation>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| k.trim().parse::<IpAddr>().ok().map(|ip| (ip, v)))
+        .collect())
 }
 
 fn default_version() -> u32 {
@@ -269,6 +273,9 @@ pub struct CompiledProfile {
     pub wafers: Vec<WaferBlock>,
     pub endpoint_groups: Vec<EndpointCardGroup>,
     pub unresolved_specs: Vec<(String, String)>,
+    /// Compiled with DNS disabled and at least one hostname-like spec was left unresolved,
+    /// so a DNS-enabled compile could add targets.
+    pub needs_dns: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -337,7 +344,9 @@ impl HostTelemetry {
             ever_seen: false,
             enriched: false,
             enriching: false,
-            hostname: entry.input_label.clone(),
+            // Only discovered names (mDNS, NetBIOS, reverse DNS) belong here; the user's
+            // label stays in `input_label` so it is never mistaken for a discovered name.
+            hostname: None,
             mac: None,
             vendor: None,
             open_ports: Vec::new(),
@@ -435,25 +444,14 @@ impl HostTelemetry {
         }
     }
 
+    /// Best human-facing name: user alias, then the label typed with the target,
+    /// then a discovered hostname. User-supplied names always win over the network.
     pub fn display_name<'a>(&'a self, annotation: Option<&'a HostAnnotation>) -> &'a str {
-        if let Some(ann) = annotation {
-            if let Some(alias) = ann.alias.as_deref() {
-                if !alias.trim().is_empty() {
-                    return alias;
-                }
-            }
-        }
-        if let Some(host) = self.hostname.as_deref() {
-            if !host.trim().is_empty() {
-                return host;
-            }
-        }
-        if let Some(lbl) = self.input_label.as_deref() {
-            if !lbl.trim().is_empty() {
-                return lbl;
-            }
-        }
-        ""
+        let non_blank = |s: Option<&'a str>| s.filter(|v| !v.trim().is_empty());
+        non_blank(annotation.and_then(|a| a.alias.as_deref()))
+            .or_else(|| non_blank(self.input_label.as_deref()))
+            .or_else(|| non_blank(self.hostname.as_deref()))
+            .unwrap_or("")
     }
 }
 
@@ -484,6 +482,8 @@ pub struct EngineSnapshot {
     pub wafers: Vec<WaferBlock>,
     pub endpoint_groups: Vec<EndpointCardGroup>,
     pub group_meta: Vec<(String, String, GroupAccent)>,
+    /// Whether enrichment probes signature TCP ports (`AppConfig::service_scan`).
+    pub service_scan: bool,
 }
 
 pub fn service_name(port: u16) -> &'static str {
@@ -560,4 +560,175 @@ pub fn classify_device(
         return DeviceKind::Windows;
     }
     DeviceKind::Unknown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(ip: [u8; 4], explicit: bool, label: Option<&str>) -> TargetEntry {
+        TargetEntry {
+            ip: IpAddr::V4(Ipv4Addr::from(ip)),
+            group_name: "G".into(),
+            group_index: 0,
+            group_accent: GroupAccent::Cyan,
+            is_explicit_endpoint: explicit,
+            input_label: label.map(str::to_string),
+            sector_slot: 0.5,
+        }
+    }
+
+    #[test]
+    fn from_entry_does_not_seed_hostname_from_label() {
+        let h = HostTelemetry::from_entry(&entry([1, 1, 1, 1], true, Some("Cloudflare")));
+        assert_eq!(h.hostname, None);
+        assert_eq!(h.input_label.as_deref(), Some("Cloudflare"));
+        assert_eq!(h.display_name(None), "Cloudflare");
+    }
+
+    #[test]
+    fn display_name_prefers_alias_then_label_then_hostname() {
+        let mut h = HostTelemetry::from_entry(&entry([1, 1, 1, 1], true, Some("Cloudflare")));
+        h.hostname = Some("one.one.one.one".into());
+        let alias = HostAnnotation {
+            alias: Some("My DNS".into()),
+            pinned: false,
+        };
+        let blank_alias = HostAnnotation {
+            alias: Some("   ".into()),
+            pinned: true,
+        };
+
+        assert_eq!(h.display_name(Some(&alias)), "My DNS");
+        assert_eq!(h.display_name(Some(&blank_alias)), "Cloudflare");
+        assert_eq!(h.display_name(None), "Cloudflare");
+
+        h.input_label = None;
+        assert_eq!(h.display_name(None), "one.one.one.one");
+        h.input_label = Some(" ".into());
+        assert_eq!(h.display_name(None), "one.one.one.one");
+
+        h.hostname = None;
+        assert_eq!(h.display_name(None), "");
+    }
+
+    #[test]
+    fn record_probe_status_transitions() {
+        let now = Instant::now();
+        let mut h = HostTelemetry::from_entry(&entry([192, 168, 1, 10], false, None));
+        assert_eq!(h.status, HostStatus::Unknown);
+
+        // Fill the 20-sample loss window with replies so it is clean.
+        assert!(h.record_probe(Some(5.0), ProbeMethod::Icmp, now), "first reply is a discovery");
+        for _ in 0..19 {
+            assert!(!h.record_probe(Some(5.0), ProbeMethod::Icmp, now));
+        }
+        assert_eq!(h.status, HostStatus::Alive);
+
+        h.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Degraded);
+        h.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Degraded);
+        h.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Down);
+        assert_eq!(h.consecutive_losses, 3);
+
+        // A reply makes the host reachable again; with 3/20 recent losses (15%) it is
+        // still reported as Degraded until the loss window clears.
+        h.record_probe(Some(5.0), ProbeMethod::Icmp, now);
+        assert!(h.status.is_reachable());
+        assert_eq!(h.consecutive_losses, 0);
+        assert_eq!(h.status, HostStatus::Degraded);
+        for _ in 0..19 {
+            h.record_probe(Some(5.0), ProbeMethod::Icmp, now);
+        }
+        assert_eq!(h.status, HostStatus::Alive);
+        assert_eq!(h.sent_count, 43);
+        assert_eq!(h.recv_count, 40);
+    }
+
+    #[test]
+    fn record_probe_reply_after_single_loss_is_alive() {
+        let now = Instant::now();
+        let mut h = HostTelemetry::from_entry(&entry([192, 168, 1, 11], false, None));
+        for _ in 0..20 {
+            h.record_probe(Some(5.0), ProbeMethod::Icmp, now);
+        }
+        h.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Degraded);
+        h.record_probe(Some(5.0), ProbeMethod::Icmp, now);
+        assert_eq!(h.status, HostStatus::Alive);
+    }
+
+    #[test]
+    fn explicit_endpoint_never_replied_goes_down_on_first_loss() {
+        let now = Instant::now();
+        let mut h = HostTelemetry::from_entry(&entry([8, 8, 8, 8], true, Some("Google")));
+        h.record_probe(None, ProbeMethod::None, now);
+        assert_eq!(h.status, HostStatus::Down);
+        assert!(!h.ever_seen);
+
+        // A swept (non-explicit) host that was never seen stays Unknown on loss.
+        let mut swept = HostTelemetry::from_entry(&entry([192, 168, 1, 12], false, None));
+        swept.record_probe(None, ProbeMethod::None, now);
+        assert_eq!(swept.status, HostStatus::Unknown);
+    }
+
+    #[test]
+    fn annotations_load_from_string_keys_and_save_as_string_keys() {
+        let raw = r#"{"annotations": {"192.168.1.20": {"alias": "nas", "pinned": true}, "fe80::1": {"pinned": true}}}"#;
+        let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        let v4: IpAddr = "192.168.1.20".parse().unwrap();
+        let v6: IpAddr = "fe80::1".parse().unwrap();
+        assert_eq!(cfg.annotations.len(), 2);
+        let nas = &cfg.annotations[&v4];
+        assert_eq!(nas.alias.as_deref(), Some("nas"));
+        assert!(nas.pinned);
+        assert_eq!(cfg.annotations[&v6].alias, None);
+        assert!(cfg.annotations[&v6].pinned);
+
+        let out: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        let ann = out["annotations"].as_object().unwrap();
+        let mut keys: Vec<&str> = ann.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["192.168.1.20", "fe80::1"]);
+        assert_eq!(ann["192.168.1.20"]["alias"], "nas");
+        assert_eq!(ann["192.168.1.20"]["pinned"], true);
+        assert_eq!(ann["fe80::1"]["pinned"], true);
+
+        // The written form loads back identically.
+        let again: AppConfig = serde_json::from_value(out).unwrap();
+        assert_eq!(again.annotations.len(), 2);
+        assert_eq!(again.annotations[&v4].alias.as_deref(), Some("nas"));
+    }
+
+    #[test]
+    fn annotations_with_unparseable_keys_are_skipped_not_fatal() {
+        let raw = r#"{
+            "active_profile_id": "p",
+            "annotations": {
+                "not-an-ip": {"alias": "junk"},
+                "192.168.1.300": {"pinned": true},
+                "10.0.0.5": {"alias": "keep"}
+            }
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(raw).expect("bad keys must not fail the config");
+        assert_eq!(cfg.active_profile_id, "p");
+        assert_eq!(cfg.annotations.len(), 1);
+        let keep: IpAddr = "10.0.0.5".parse().unwrap();
+        assert_eq!(cfg.annotations[&keep].alias.as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn service_scan_defaults_on_and_round_trips() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.service_scan, "a missing field keeps the existing behaviour (scan on)");
+
+        let off: AppConfig = serde_json::from_str(r#"{"service_scan": false}"#).unwrap();
+        assert!(!off.service_scan);
+        let json = serde_json::to_string(&off).unwrap();
+        assert!(json.contains(r#""service_scan":false"#), "{}", json);
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!back.service_scan);
+    }
 }

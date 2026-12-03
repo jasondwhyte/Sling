@@ -91,9 +91,12 @@ fn main() -> eframe::Result<()> {
     }
 
     let storage = resolve_config_storage(cli_config_path.as_deref());
-    let (mut cfg, _created) = load_or_create_config(&storage);
+    let mut loaded = load_or_create_config(&storage);
+    if let Some(warning) = &loaded.warning {
+        eprintln!("sling: {}", warning);
+    }
     if let Some(t) = cli_theme_override {
-        cfg.theme = t;
+        loaded.config.theme = t;
     }
 
     let icon = Arc::new(generate_window_icon());
@@ -105,14 +108,17 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1240.0, 760.0])
             .with_min_inner_size([840.0, 540.0])
             .with_icon(icon),
-        multisampling: 4,
+        // No MSAA: egui feathers its own tessellated shapes, and requesting
+        // samples makes startup fail outright on GL stacks without multisampled
+        // configs (software GL, some VMs and remote desktops).
+        multisampling: 0,
         ..Default::default()
     };
 
     eframe::run_native(
         "Sling",
         native_options,
-        Box::new(move |cc| Ok(Box::new(SlingApp::new(cc, cfg, storage)))),
+        Box::new(move |cc| Ok(Box::new(SlingApp::new(cc, loaded, storage)))),
     )
 }
 

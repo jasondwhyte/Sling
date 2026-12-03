@@ -74,9 +74,32 @@ jobs:
       - name: Verify self-test
         shell: pwsh
         run: |
-          Get-Item target\release\sling.exe | Select-Object Name, Length
-          .\target\release\sling.exe --version
-          .\target\release\sling.exe --self-test
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'target\release\sling.exe').Path
+          Get-Item $exe | Select-Object Name, Length
+
+          # sling.exe is a GUI-subsystem binary, so a bare invocation returns
+          # immediately and loses both output and exit code. Wait for it and
+          # capture its streams explicitly.
+          function Invoke-Sling([string]$Arg, [string]$Expect) {
+            $out = Join-Path $env:RUNNER_TEMP 'sling-stdout.txt'
+            $err = Join-Path $env:RUNNER_TEMP 'sling-stderr.txt'
+            $p = Start-Process -FilePath $exe -ArgumentList $Arg -Wait -PassThru -NoNewWindow `
+              -RedirectStandardOutput $out -RedirectStandardError $err
+            $stdout = (Get-Content $out -Raw -ErrorAction SilentlyContinue)
+            $stderr = (Get-Content $err -Raw -ErrorAction SilentlyContinue)
+            Write-Host "--- sling $Arg (exit $($p.ExitCode)) ---"
+            if ($stdout) { Write-Host $stdout }
+            if ($stderr) { Write-Host "stderr: $stderr" }
+            if ($p.ExitCode -ne 0) { throw "sling $Arg exited with code $($p.ExitCode)" }
+            if ([string]::IsNullOrWhiteSpace($stdout)) { throw "sling $Arg produced no output" }
+            if ($Expect -and -not $stdout.Contains($Expect)) {
+              throw "sling $Arg output did not contain '$Expect'"
+            }
+          }
+
+          Invoke-Sling '--version' 'sling '
+          Invoke-Sling '--self-test' '"tool":"sling"'
 
       - name: Upload Windows binary
         uses: actions/upload-artifact@v4
