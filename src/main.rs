@@ -108,7 +108,10 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1240.0, 760.0])
             .with_min_inner_size([840.0, 540.0])
             .with_icon(icon),
-        multisampling: 4,
+        // No MSAA: egui feathers its own tessellated shapes, and requesting
+        // samples makes startup fail outright on GL stacks without multisampled
+        // configs (software GL, some VMs and remote desktops).
+        multisampling: 0,
         ..Default::default()
     };
 

@@ -43,7 +43,36 @@ pub fn render_orbital_radar(
     painter.rect_filled(rect, CornerRadius::ZERO, p.bg_canvas);
 
     let center = rect.center();
-    let max_r = (rect.width().min(rect.height()) * 0.5 - 38.0).max(60.0);
+
+    // Group sector labels sit outside the bezel; lay them out first so the radius can leave
+    // room for them inside the canvas.
+    let num_groups = snap.group_meta.len().max(1);
+    let sector_span = TAU / num_groups as f32;
+    let start_offset = -std::f32::consts::FRAC_PI_2; // 12 o'clock
+    let sector_labels: Vec<(f32, Color32, std::sync::Arc<egui::Galley>)> = snap
+        .group_meta
+        .iter()
+        .enumerate()
+        .map(|(gi, (_gid, gname, gaccent))| {
+            let a_mid = start_offset + (gi as f32 + 0.5) * sector_span;
+            let gcol = p.group_color(*gaccent);
+            let alive_in_g = snap
+                .hosts
+                .values()
+                .filter(|h| h.group_index == gi && h.status.is_reachable())
+                .count();
+            let galley = sector_label_galley(ui, gname, alive_in_g, gcol);
+            (a_mid, gcol, galley)
+        })
+        .collect();
+    let label_extents: Vec<(f32, f32)> = sector_labels
+        .iter()
+        .map(|(a, _, g)| (a.cos(), g.size().x))
+        .collect();
+    let base_r = rect.width().min(rect.height()) * 0.5 - 38.0;
+    let max_r = base_r
+        .min(radius_fitting_labels(rect.width() * 0.5, &label_extents))
+        .max(60.0);
     let now = Instant::now();
 
     // Subtle radial background gradient rings in Obsidian mode
@@ -64,9 +93,16 @@ pub fn render_orbital_radar(
         (250.0, "250ms"),
     ];
 
+    // On a small radar adjacent ring labels collide; skip a label that would overlap the
+    // previous one (the ring itself is still drawn).
+    let mut last_label_r: Option<f32> = None;
     for &(ms, label) in rings {
         let r = log_rtt_radius(ms) * max_r;
         painter.circle_stroke(center, r, Stroke::new(1.0_f32, p.graticule));
+        if last_label_r.is_some_and(|prev| r - prev < RING_LABEL_MIN_GAP) {
+            continue;
+        }
+        last_label_r = Some(r);
         let lbl_pos = Pos2::new(center.x + 5.0, center.y - r + 2.0);
         painter.text(
             lbl_pos,
@@ -81,14 +117,8 @@ pub fn render_orbital_radar(
     painter.circle_stroke(center, max_r, Stroke::new(1.1_f32, p.border_strong));
 
     // Group angular sector dividers & perimeter labels
-    let num_groups = snap.group_meta.len().max(1);
-    let sector_span = TAU / num_groups as f32;
-    let start_offset = -std::f32::consts::FRAC_PI_2; // 12 o'clock
-
-    for (gi, (_gid, gname, gaccent)) in snap.group_meta.iter().enumerate() {
+    for (gi, (a_mid, gcol, galley)) in sector_labels.into_iter().enumerate() {
         let a0 = start_offset + gi as f32 * sector_span;
-        let a_mid = a0 + sector_span * 0.5;
-        let gcol = p.group_color(*gaccent);
 
         if num_groups > 1 {
             let p_in = Pos2::new(center.x + a0.cos() * (max_r * 0.09), center.y + a0.sin() * (max_r * 0.09));
@@ -110,26 +140,23 @@ pub fn render_orbital_radar(
         }
         painter.add(egui::Shape::line(arc_pts, Stroke::new(2.2_f32, with_alpha(gcol, 165))));
 
-        // Count active hosts in this sector
-        let alive_in_g = snap
-            .hosts
-            .values()
-            .filter(|h| h.group_index == gi && h.status.is_reachable())
-            .count();
-
-        let label_r = max_r + 16.0;
+        let label_r = max_r + SECTOR_LABEL_GAP;
         let lpos = Pos2::new(center.x + a_mid.cos() * label_r, center.y + a_mid.sin() * label_r);
-        let align = if a_mid.cos() > 0.25 {
+        let align = if a_mid.cos() > SIDE_LABEL_COS {
             Align2::LEFT_CENTER
-        } else if a_mid.cos() < -0.25 {
+        } else if a_mid.cos() < -SIDE_LABEL_COS {
             Align2::RIGHT_CENTER
         } else if a_mid.sin() < 0.0 {
             Align2::CENTER_BOTTOM
         } else {
             Align2::CENTER_TOP
         };
-        let sector_lbl = format!("{} ({})", gname, alive_in_g);
-        painter.text(lpos, align, sector_lbl, sans(11.0), gcol);
+        // Safety net when the canvas is too small for the reserved room: keep the text inside.
+        let mut lrect = align.anchor_size(lpos, galley.size());
+        let x = clamp_span(lrect.left(), lrect.width(), rect.left() + SECTOR_LABEL_PAD, rect.right() - SECTOR_LABEL_PAD);
+        let y = clamp_span(lrect.top(), lrect.height(), rect.top() + 2.0, rect.bottom() - 2.0);
+        lrect = lrect.translate(Vec2::new(x - lrect.left(), y - lrect.top()));
+        painter.galley(lrect.min, galley, gcol);
     }
 
     // Active CIDR sweep radar beam
@@ -426,6 +453,53 @@ fn paint_hover_hud(
     }
 }
 
+/// Minimum radial distance between two drawn ring labels (mono 9.5 is ~12 px tall).
+const RING_LABEL_MIN_GAP: f32 = 13.0;
+/// Gap between the bezel and a sector label.
+const SECTOR_LABEL_GAP: f32 = 16.0;
+/// Minimum distance between a sector label and the canvas edge.
+const SECTOR_LABEL_PAD: f32 = 6.0;
+/// Sector labels wider than this get their group name truncated with an ellipsis.
+const SECTOR_LABEL_MAX_W: f32 = 120.0;
+/// Labels whose direction has |cos| above this are anchored beside the bezel (left/right).
+const SIDE_LABEL_COS: f32 = 0.25;
+
+/// Lay out "<group> (<alive>)", truncating the group name until it fits `SECTOR_LABEL_MAX_W`.
+fn sector_label_galley(ui: &egui::Ui, gname: &str, alive: usize, col: Color32) -> std::sync::Arc<egui::Galley> {
+    let full = gname.chars().count();
+    let mut chars = full;
+    loop {
+        let name = if chars >= full { gname.to_string() } else { truncate_label(gname, chars) };
+        let galley = ui.fonts(|f| f.layout_no_wrap(format!("{} ({})", name, alive), sans(11.0), col));
+        if galley.size().x <= SECTOR_LABEL_MAX_W || chars <= 2 {
+            return galley;
+        }
+        chars -= 1;
+    }
+}
+
+/// Largest radar radius for which every side-anchored sector label, given as
+/// `(cos(angle), width)`, fits horizontally within `half_w` of the canvas centre
+/// (label starts `SECTOR_LABEL_GAP` past the bezel and keeps `SECTOR_LABEL_PAD` to the edge).
+/// Returns infinity when no label is side-anchored.
+fn radius_fitting_labels(half_w: f32, labels: &[(f32, f32)]) -> f32 {
+    labels
+        .iter()
+        .filter(|(c, _)| c.abs() > SIDE_LABEL_COS)
+        .map(|&(c, w)| (half_w - SECTOR_LABEL_PAD - w) / c.abs() - SECTOR_LABEL_GAP)
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Start of a span of length `len` moved as little as possible to lie within `[lo, hi]`.
+/// If the span is longer than the range it starts at `lo` (never panics like `f32::clamp`).
+fn clamp_span(start: f32, len: f32, lo: f32, hi: f32) -> f32 {
+    if len >= hi - lo {
+        lo
+    } else {
+        start.max(lo).min(hi - len)
+    }
+}
+
 fn truncate_label(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -439,6 +513,41 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_labels_fit_inside_canvas_at_fitted_radius() {
+        let half_w = 220.0;
+        // Two groups: labels at 3 and 9 o'clock.
+        let labels = [(1.0, 70.0), (-1.0, 50.0)];
+        let r = radius_fitting_labels(half_w, &labels);
+        assert_eq!(r, 220.0 - 6.0 - 70.0 - 16.0);
+        for &(c, w) in &labels {
+            let start = c * (r + SECTOR_LABEL_GAP);
+            let outer = start.abs() + w;
+            assert!(outer <= half_w - SECTOR_LABEL_PAD + 1e-3);
+        }
+        // Four groups: diagonal labels need less radius reduction than horizontal ones.
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        let r4 = radius_fitting_labels(half_w, &[(d, 70.0), (d, 70.0), (-d, 70.0), (-d, 70.0)]);
+        assert!(r4 > r);
+        assert!(d * (r4 + SECTOR_LABEL_GAP) + 70.0 <= half_w - SECTOR_LABEL_PAD + 1e-3);
+    }
+
+    #[test]
+    fn centred_labels_do_not_constrain_radius() {
+        assert_eq!(radius_fitting_labels(200.0, &[(0.0, 300.0), (0.2, 90.0)]), f32::INFINITY);
+        assert_eq!(radius_fitting_labels(200.0, &[]), f32::INFINITY);
+    }
+
+    #[test]
+    fn clamp_span_keeps_inside_and_never_inverts() {
+        assert_eq!(clamp_span(-10.0, 50.0, 0.0, 100.0), 0.0);
+        assert_eq!(clamp_span(80.0, 50.0, 0.0, 100.0), 50.0);
+        assert_eq!(clamp_span(20.0, 50.0, 0.0, 100.0), 20.0);
+        // Span longer than the range, or an inverted range: pinned to lo, no panic.
+        assert_eq!(clamp_span(20.0, 150.0, 0.0, 100.0), 0.0);
+        assert_eq!(clamp_span(20.0, 5.0, 10.0, 0.0), 10.0);
+    }
 
     #[test]
     fn hud_origin_centres_on_anchor_and_flips_near_right_edge() {

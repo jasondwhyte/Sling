@@ -126,6 +126,10 @@ pub fn render_inspector_panel(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Keep a gutter on the right for the floating scroll bar.
+            ui.set_max_width((ui.available_width() - INSPECTOR_SCROLL_GUTTER).max(0.0));
+            // The panel has a fixed width; size every row from it so nothing grows past the edge.
+            let full_w = ui.available_width();
             ui.add_space(2.0);
 
             // Header identity row
@@ -252,9 +256,9 @@ pub fn render_inspector_panel(
             ui.add_space(10.0);
 
             // 2x2 Precision Telemetry Stat Tiles
-            let tile_w = (ui.available_width() - 8.0) * 0.5;
+            let tile_w = row_item_width(full_w, 2, ROW_GAP);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
                 metric_tile(ui, tile_w, "LAST RTT", &format_rtt(host.last_rtt_ms), col, p);
                 metric_tile(
                     ui,
@@ -267,7 +271,7 @@ pub fn render_inspector_panel(
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
                 let minmax = match (host.min_rtt_ms, host.max_rtt_ms) {
                     (Some(lo), Some(hi)) => format!("{} / {}", format_rtt(Some(lo)), format_rtt(Some(hi))),
                     _ => "-- / --".to_string(),
@@ -294,6 +298,7 @@ pub fn render_inspector_panel(
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_width(frame_content_width(full_w, CARD_MARGIN));
                     ui.label(
                         egui::RichText::new("HOST INTELLIGENCE")
                             .font(mono(9.5))
@@ -342,6 +347,7 @@ pub fn render_inspector_panel(
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_width(frame_content_width(full_w, CARD_MARGIN));
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("DETECTED SERVICES")
@@ -390,7 +396,8 @@ pub fn render_inspector_panel(
 
             // Quick Actions Row
             ui.horizontal(|ui| {
-                let half = (ui.available_width() - 8.0) * 0.5;
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
+                let half = row_item_width(full_w, 2, ROW_GAP);
                 if ui
                     .add_sized(
                         [half, 28.0],
@@ -423,17 +430,49 @@ pub fn render_inspector_panel(
     action
 }
 
+/// Space kept free right of the inspector content for the floating scroll bar (6 px wide,
+/// see `apply_egui_theme`); taken out of the panel's right margin.
+pub const INSPECTOR_SCROLL_GUTTER: f32 = 10.0;
+
+/// Horizontal gap between side-by-side tiles and buttons.
+const ROW_GAP: f32 = 8.0;
+/// Inner margin of the inspector cards (each side).
+const CARD_MARGIN: f32 = 10.0;
+/// Horizontal inner margin of a metric tile (each side).
+const TILE_MARGIN_X: f32 = 9.0;
+/// Stroke width of cards and tiles; egui 0.31 counts it in the frame's outer size.
+const FRAME_STROKE: f32 = 1.0;
+
+/// Width of each of `n` equal items laid out in a row of `avail` px with `gap` between them,
+/// rounded down to whole pixels so the row never exceeds `avail`.
+fn row_item_width(avail: f32, n: usize, gap: f32) -> f32 {
+    let n = n.max(1);
+    ((avail - (n - 1) as f32 * gap) / n as f32).floor().max(0.0)
+}
+
+/// Content width of a frame with horizontal inner margin `margin_x` and a `FRAME_STROKE`
+/// border whose outer width must be `outer_w`.
+fn frame_content_width(outer_w: f32, margin_x: f32) -> f32 {
+    (outer_w - 2.0 * (margin_x + FRAME_STROKE)).max(0.0)
+}
+
 fn metric_tile(ui: &mut egui::Ui, width: f32, label: &str, value: &str, val_color: Color32, p: &Palette) {
     egui::Frame::new()
         .fill(p.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, p.border))
+        .stroke(Stroke::new(FRAME_STROKE, p.border))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(9, 7))
+        .inner_margin(egui::Margin::symmetric(TILE_MARGIN_X as i8, 7))
         .show(ui, |ui| {
-            ui.set_width((width - 20.0).max(80.0));
-            ui.label(egui::RichText::new(label).font(mono(8.8)).color(p.text_muted));
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(value).font(mono(12.5)).strong().color(val_color));
+            ui.set_width(frame_content_width(width, TILE_MARGIN_X));
+            // The row is horizontal; stack label over value inside the tile.
+            ui.vertical(|ui| {
+                ui.add(egui::Label::new(egui::RichText::new(label).font(mono(8.8)).color(p.text_muted)).truncate());
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(value).font(mono(12.5)).strong().color(val_color))
+                        .truncate(),
+                );
+            });
         });
 }
 
@@ -597,6 +636,32 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn row_items_fill_without_overflow() {
+        for avail in [0.0, 50.0, 287.0, 288.0, 289.5, 400.0] {
+            for n in 1..=4 {
+                let w = row_item_width(avail, n, ROW_GAP);
+                assert!(w >= 0.0);
+                let total = n as f32 * w + (n - 1) as f32 * ROW_GAP;
+                if avail >= (n - 1) as f32 * ROW_GAP {
+                    assert!(total <= avail, "avail={avail} n={n}");
+                    assert!(avail - total < n as f32, "avail={avail} n={n}: slack too big");
+                }
+            }
+        }
+        assert_eq!(row_item_width(288.0, 2, 8.0), 140.0);
+        assert_eq!(row_item_width(100.0, 0, 8.0), 100.0);
+    }
+
+    #[test]
+    fn frame_content_plus_chrome_is_outer_width() {
+        let outer = row_item_width(288.0, 2, ROW_GAP);
+        let content = frame_content_width(outer, TILE_MARGIN_X);
+        assert_eq!(content + 2.0 * TILE_MARGIN_X + 2.0 * FRAME_STROKE, outer);
+        assert_eq!(frame_content_width(288.0, CARD_MARGIN), 266.0);
+        assert_eq!(frame_content_width(5.0, CARD_MARGIN), 0.0);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::export::{build_csv_export, build_json_export, write_export_file};
 use crate::filter::HostFilter;
 use crate::model::{AppConfig, CompiledProfile, LensMode, Profile, ThemeMode};
 use crate::ui::header::{render_status_footer, render_top_header, HeaderAction};
-use crate::ui::inspector::{render_inspector_panel, AliasEditState, InspectorAction};
+use crate::ui::inspector::{render_inspector_panel, AliasEditState, InspectorAction, INSPECTOR_SCROLL_GUTTER};
 use crate::ui::profile_modal::{render_profile_modal, ModalOutcome, ProfileEditorState};
 use crate::ui::radar::{render_orbital_radar, RadarViewState};
 use crate::ui::table::{render_table_lens, TableViewState};
@@ -458,6 +458,10 @@ impl eframe::App for SlingApp {
 
         // Global keyboard shortcuts (ignored when typing into a TextEdit)
         let wants_kb = ctx.wants_keyboard_input();
+        // egui drops keyboard focus on Escape before `update` runs, so ask whether the filter
+        // box held focus on the previous frame to let Esc clear it.
+        let filter_was_focused =
+            ctx.memory(|m| m.had_focus_last_frame(egui::Id::new("sling_filter_input")));
         let mut shortcut_changed_cfg = false;
         let mut shortcut_sweep = false;
         ctx.input(|i| {
@@ -473,18 +477,24 @@ impl eframe::App for SlingApp {
                 ]
                 .into_iter()
                 .find(|(k, _)| i.key_pressed(*k));
+                // Independent checks: on a slow frame several keys can arrive together, and
+                // each must still take effect.
                 if i.key_pressed(Key::Slash) {
                     self.focus_filter_next = true;
-                } else if let Some((_, mode)) = lens_key {
+                }
+                if let Some((_, mode)) = lens_key {
                     if self.cfg.lens != mode {
                         self.cfg.lens = mode;
                         shortcut_changed_cfg = true;
                     }
-                } else if i.key_pressed(Key::Space) {
+                }
+                if i.key_pressed(Key::Space) {
                     self.engine.send(EngineCommand::SetPaused(!snap.paused));
-                } else if i.key_pressed(Key::S) {
+                }
+                if i.key_pressed(Key::S) {
                     shortcut_sweep = true;
-                } else if i.key_pressed(Key::T) {
+                }
+                if i.key_pressed(Key::T) {
                     self.cfg.theme = match self.cfg.theme {
                         ThemeMode::Obsidian => ThemeMode::Daylight,
                         ThemeMode::Daylight => ThemeMode::Obsidian,
@@ -495,7 +505,7 @@ impl eframe::App for SlingApp {
             if i.key_pressed(Key::Escape) {
                 if self.profile_modal.open {
                     self.profile_modal.open = false;
-                } else if !self.filter_text.is_empty() && wants_kb {
+                } else if !self.filter_text.is_empty() && (wants_kb || filter_was_focused) {
                     self.filter_text.clear();
                 } else if self.selected_host.is_some() {
                     self.selected_host = None;
@@ -613,7 +623,14 @@ impl eframe::App for SlingApp {
                     egui::Frame::new()
                         .fill(p.bg_panel)
                         .stroke(Stroke::new(1.0_f32, p.border))
-                        .inner_margin(egui::Margin::symmetric(14, 12)),
+                        // Right margin is split with a gutter inside the inspector's scroll
+                        // area so the floating scroll bar never covers content.
+                        .inner_margin(egui::Margin {
+                            left: 14,
+                            right: 14 - INSPECTOR_SCROLL_GUTTER as i8,
+                            top: 12,
+                            bottom: 12,
+                        }),
                 )
                 .show(ctx, |ui| {
                     inspector_action = render_inspector_panel(

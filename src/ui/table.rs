@@ -102,6 +102,9 @@ pub fn render_table_lens(
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(0))
                 .show(ui, |ui| {
+                    // Columns that fit the table width; the rest are left out of both the header
+                    // and the rows, so the header never pushes the table past its container.
+                    let n_cols = visible_columns(ui.available_width());
                     // Column header row
                     let hdr_h = 30.0;
                     let (hdr_rect, _) =
@@ -120,15 +123,33 @@ pub fn render_table_lens(
                         ui.horizontal_centered(|ui| {
                             ui.add_space(10.0);
                             header_btn(ui, "ST", 26.0, SortColumn::Status, state, p);
-                            header_btn(ui, "IP ADDRESS", 122.0, SortColumn::Ip, state, p);
-                            header_btn(ui, "HOST / ALIAS", 155.0, SortColumn::Name, state, p);
-                            header_btn(ui, "GROUP", 104.0, SortColumn::Group, state, p);
-                            header_btn(ui, "RTT", 68.0, SortColumn::Rtt, state, p);
-                            ui.add_sized([60.0, 20.0], egui::Label::new(egui::RichText::new("WAVE").font(mono(9.5)).color(p.text_muted)));
-                            header_btn(ui, "JIT", 56.0, SortColumn::Jitter, state, p);
-                            header_btn(ui, "LOSS", 54.0, SortColumn::Loss, state, p);
-                            ui.add_sized([120.0, 20.0], egui::Label::new(egui::RichText::new("VENDOR").font(mono(9.5)).color(p.text_muted)));
-                            ui.label(egui::RichText::new("SERVICES").font(mono(9.5)).color(p.text_muted));
+                            if n_cols > 0 {
+                                header_btn(ui, "IP ADDRESS", 122.0, SortColumn::Ip, state, p);
+                            }
+                            if n_cols > 1 {
+                                header_btn(ui, "HOST / ALIAS", 155.0, SortColumn::Name, state, p);
+                            }
+                            if n_cols > 2 {
+                                header_btn(ui, "GROUP", 104.0, SortColumn::Group, state, p);
+                            }
+                            if n_cols > 3 {
+                                header_btn(ui, "RTT", 68.0, SortColumn::Rtt, state, p);
+                            }
+                            if n_cols > 4 {
+                                ui.add_sized([60.0, 20.0], egui::Label::new(egui::RichText::new("WAVE").font(mono(9.5)).color(p.text_muted)));
+                            }
+                            if n_cols > 5 {
+                                header_btn(ui, "JIT", 56.0, SortColumn::Jitter, state, p);
+                            }
+                            if n_cols > 6 {
+                                header_btn(ui, "LOSS", 54.0, SortColumn::Loss, state, p);
+                            }
+                            if n_cols > 7 {
+                                ui.add_sized([120.0, 20.0], egui::Label::new(egui::RichText::new("VENDOR").font(mono(9.5)).color(p.text_muted)));
+                            }
+                            if n_cols > 8 {
+                                ui.label(egui::RichText::new("SERVICES").font(mono(9.5)).color(p.text_muted));
+                            }
                         });
                     });
 
@@ -162,7 +183,8 @@ pub fn render_table_lens(
                                 );
 
                                 let col = p.rtt_color(host.last_rtt_ms, host.status);
-                                let painter = ui.painter_at(rrect);
+                                // Clip cell text to the visible columns (see `n_cols`).
+                                let painter = ui.painter_at(rrect.with_max_x(columns_right(rrect, n_cols)));
 
                                 // Device glyph
                                 let g_rect = Rect::from_center_size(
@@ -290,6 +312,28 @@ pub fn render_table_lens(
         });
 }
 
+/// Right edge, relative to the row's left edge, of each data column after the status glyph:
+/// IP, host / alias, group, RTT, wave, jitter, loss, vendor, services (minimum useful width).
+const COLUMN_ENDS: [f32; 9] = [172.0, 335.0, 447.0, 521.0, 589.0, 653.0, 715.0, 843.0, 903.0];
+
+/// Number of leading data columns that fit completely in a table `width` px wide.
+fn visible_columns(width: f32) -> usize {
+    COLUMN_ENDS.iter().take_while(|&&end| end <= width).count()
+}
+
+/// Right clip edge for a row's cell text when `n_cols` columns are visible: the end of the
+/// last visible fixed column, or the row's own right edge once the free-width services
+/// column is shown.
+fn columns_right(row: Rect, n_cols: usize) -> f32 {
+    if n_cols >= COLUMN_ENDS.len() {
+        row.right()
+    } else if n_cols == 0 {
+        row.left() + 42.0
+    } else {
+        (row.left() + COLUMN_ENDS[n_cols - 1]).min(row.right())
+    }
+}
+
 fn header_btn(
     ui: &mut egui::Ui,
     label: &str,
@@ -401,6 +445,24 @@ mod tests {
     use super::*;
     use crate::model::{GroupAccent, ProbeMethod, TargetEntry};
     use std::time::Instant;
+
+    #[test]
+    fn visible_columns_drop_from_the_right() {
+        assert_eq!(visible_columns(0.0), 0);
+        assert_eq!(visible_columns(812.0), 7); // 840 px window: through LOSS
+        assert_eq!(visible_columns(896.0), 8); // 1240 px with inspector: through VENDOR
+        assert_eq!(visible_columns(1212.0), 9);
+        assert!(COLUMN_ENDS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn row_clip_stays_inside_row() {
+        let row = Rect::from_min_max(egui::Pos2::new(14.0, 0.0), egui::Pos2::new(826.0, 30.0));
+        let n = visible_columns(row.width());
+        assert_eq!(columns_right(row, n), 14.0 + 715.0);
+        assert_eq!(columns_right(row, COLUMN_ENDS.len()), row.right());
+        assert!(columns_right(row, 0) <= row.right());
+    }
 
     fn host(last: u8, group: &str, label: Option<&str>) -> HostTelemetry {
         HostTelemetry::from_entry(&TargetEntry {

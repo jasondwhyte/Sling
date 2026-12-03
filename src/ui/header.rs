@@ -96,21 +96,34 @@ pub fn render_top_header(
                     action = HeaderAction::OpenProfileModal;
                 }
 
-                // 3. Ctrl+K Smart Filter Bar
-                let filter_w = (ui.available_width() - 425.0).clamp(150.0, 310.0);
+                // 3. Ctrl+K Smart Filter Bar: takes whatever the right-hand controls leave free
+                // (their widths are measured on the previous frame), so it never runs under them.
+                let right_w_id = egui::Id::new("sling_header_right_w");
+                let extras_w_id = egui::Id::new("sling_header_filter_extras_w");
+                let (right_w, extras_w) = ui.data(|d| {
+                    (
+                        d.get_temp::<f32>(right_w_id).unwrap_or(FALLBACK_RIGHT_W),
+                        d.get_temp::<f32>(extras_w_id).unwrap_or(FALLBACK_EXTRAS_W),
+                    )
+                });
+                let spacing = ui.spacing().item_spacing.x;
+                let extras_w = if filter_text.is_empty() { 0.0 } else { extras_w };
+                let filter_w = filter_box_width(ui.available_width(), right_w, extras_w, spacing);
                 let te_id = egui::Id::new("sling_filter_input");
                 let resp = ui.add_sized(
                     [filter_w, 27.0],
                     egui::TextEdit::singleline(filter_text)
                         .id(te_id)
                         .hint_text("Ctrl+K  Filter IP, host, <10ms, port:22, loss…")
-                        .font(mono(11.0)),
+                        .font(mono(11.0))
+                        .vertical_align(egui::Align::Center),
                 );
                 if *focus_filter {
                     resp.request_focus();
                     *focus_filter = false;
                 }
 
+                let extras_start = ui.min_rect().right();
                 if !filter_text.is_empty() {
                     if let Some(cnt) = match_count {
                         ui.label(egui::RichText::new(format!("{}", cnt)).font(mono(10.5)).color(p.cyan));
@@ -122,10 +135,12 @@ pub fn render_top_header(
                     {
                         filter_text.clear();
                     }
+                    let used = ui.min_rect().right() - extras_start;
+                    ui.data_mut(|d| d.insert_temp(extras_w_id, used));
                 }
 
                 // 4. Right-aligned Lens Switcher & Pulse Controls
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let right = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
                     // Theme toggle
@@ -254,11 +269,30 @@ pub fn render_top_header(
                                 }
                             });
                         });
+                    ui.min_rect().width()
                 });
+                ui.data_mut(|d| d.insert_temp(right_w_id, right.inner));
             });
         });
 
     action
+}
+
+/// Widest the filter box gets.
+const FILTER_MAX_W: f32 = 310.0;
+/// Narrowest the filter box gets; below this it would be unusable.
+const FILTER_MIN_W: f32 = 36.0;
+/// First-frame guesses for the measured widths of the right-hand controls and of the
+/// match count + clear button that follow a non-empty filter.
+const FALLBACK_RIGHT_W: f32 = 440.0;
+const FALLBACK_EXTRAS_W: f32 = 48.0;
+
+/// Width of the filter box given the width left in the header row (`avail`), the width of
+/// the right-aligned controls, the width of the items that follow the box, and the item
+/// spacing that separates the box (or its trailing items) from the right-hand block.
+fn filter_box_width(avail: f32, right_w: f32, extras_w: f32, spacing: f32) -> f32 {
+    // Constant bounds (MIN < MAX), so `clamp` cannot panic here.
+    (avail - right_w - extras_w - spacing).clamp(FILTER_MIN_W, FILTER_MAX_W)
 }
 
 pub fn render_status_footer(
@@ -331,4 +365,27 @@ pub fn render_status_footer(
 fn vertical_divider(ui: &mut egui::Ui, p: &Palette) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
     ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0_f32, p.border));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_box_takes_free_space_up_to_max() {
+        assert_eq!(filter_box_width(1000.0, 430.0, 0.0, 10.0), FILTER_MAX_W);
+        assert_eq!(filter_box_width(600.0, 430.0, 0.0, 10.0), 160.0);
+        assert_eq!(filter_box_width(600.0, 430.0, 48.0, 10.0), 112.0);
+    }
+
+    #[test]
+    fn filter_box_never_exceeds_free_space_when_room_for_minimum() {
+        for avail in (0..=1200).map(|a| a as f32) {
+            let w = filter_box_width(avail, 430.0, 48.0, 10.0);
+            assert!((FILTER_MIN_W..=FILTER_MAX_W).contains(&w));
+            if avail - 430.0 - 48.0 - 10.0 >= FILTER_MIN_W {
+                assert!(w + 430.0 + 48.0 + 10.0 <= avail);
+            }
+        }
+    }
 }
