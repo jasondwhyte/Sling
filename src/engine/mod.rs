@@ -386,15 +386,18 @@ impl SweepTracker {
 #[derive(Debug, Clone, Copy)]
 struct InFlight {
     ticket: u64,
-    since: Instant,
+    /// When a worker began running the probe; `None` while the job is still queued.
+    started: Option<Instant>,
 }
 
 /// Decides when a host may get another live/turbo probe.
 ///
 /// - In-flight guard: at most one live/turbo probe per host is queued or running. Each dispatch
 ///   gets a unique ticket and only the outcome carrying that ticket releases the host, so outcomes
-///   of jobs dispatched before a `clear()` can neither release nor double-book a host. Entries
-///   older than `IN_FLIGHT_EXPIRY` stop blocking, so a lost outcome cannot pin a host forever.
+///   of jobs dispatched before a `clear()` can neither release nor double-book a host. A booking
+///   holds for as long as its job is queued, however deep the backlog; only once a worker has
+///   started the probe does `IN_FLIGHT_EXPIRY` begin to run, so a lost outcome cannot pin a host
+///   forever and a slow queue cannot cause a second probe to be enqueued.
 /// - Backoff: Down hosts are probed less often as `consecutive_losses` grows.
 #[derive(Debug)]
 struct LiveScheduler {
@@ -437,7 +440,10 @@ impl LiveScheduler {
     fn is_in_flight(&self, ip: &IpAddr, now: Instant) -> bool {
         self.in_flight
             .get(ip)
-            .is_some_and(|f| now.saturating_duration_since(f.since) < self.expiry)
+            .is_some_and(|f| match f.started {
+                None => true,
+                Some(t) => now.saturating_duration_since(t) < self.expiry,
+            })
     }
 
     /// Books a probe for `ip` if none is in flight and at least `min_interval` has passed since
@@ -453,9 +459,19 @@ impl LiveScheduler {
         }
         self.next_ticket += 1;
         let ticket = self.next_ticket;
-        self.in_flight.insert(ip, InFlight { ticket, since: now });
+        self.in_flight.insert(ip, InFlight { ticket, started: None });
         self.last_dispatch.insert(ip, now);
         Some(ticket)
+    }
+
+    /// Records that a worker began running the probe booked under `ticket`, which starts the
+    /// lost-outcome expiry clock. Ignored if `ticket` is no longer the current booking.
+    fn mark_started(&mut self, ip: IpAddr, ticket: u64, when: Instant) {
+        if let Some(f) = self.in_flight.get_mut(&ip) {
+            if f.ticket == ticket && f.started.is_none() {
+                f.started = Some(when);
+            }
+        }
     }
 
     /// Releases `ip` if `ticket` is the one currently in flight. Returns whether it was released.
@@ -580,6 +596,9 @@ fn run_coordinator(
     let probe_queue = Arc::new(WorkQueue::<ProbeJob>::new());
     let enrich_queue = Arc::new(WorkQueue::<EnrichJob>::new());
     let (outcome_tx, outcome_rx) = mpsc::channel::<ProbeOutcome>();
+    // Workers report when they begin a live/turbo probe so the in-flight expiry clock runs from
+    // the start of the probe, not from when it was queued.
+    let (started_tx, started_rx) = mpsc::channel::<(IpAddr, u64, Instant)>();
     let (enrich_tx, enrich_rx) = mpsc::channel::<(u64, enrich::EnrichmentResult)>();
     let arp_cache = Arc::new(RwLock::new(read_arp_table()));
 
@@ -590,12 +609,16 @@ fn run_coordinator(
         let pq = Arc::clone(&probe_queue);
         let gen = Arc::clone(&generation);
         let otx = outcome_tx.clone();
+        let stx = started_tx.clone();
         if let Ok(h) = thread::Builder::new()
             .name(format!("sling-probe-{}", idx))
             .spawn(move || {
                 while let Some(job) = pq.pop() {
                     if job.generation != gen.load(Ordering::Relaxed) {
                         continue;
+                    }
+                    if !job.kind.is_sweep() {
+                        let _ = stx.send((job.ip, job.ticket, Instant::now()));
                     }
                     let (rtt_ms, method) = match job.kind {
                         JobKind::SweepIcmpBlitz => {
@@ -755,7 +778,12 @@ fn run_coordinator(
             }
         }
 
-        // 3. Apply incoming probe outcomes in a single batched write lock
+        // 3. Apply incoming probe outcomes in a single batched write lock.
+        // Start notices are drained first: a worker always sends its start notice before its
+        // outcome, and a notice for a booking that has already completed is ignored.
+        while let Ok((ip, ticket, when)) = started_rx.try_recv() {
+            live.mark_started(ip, ticket, when);
+        }
         let mut batched_outcomes = Vec::new();
         while let Ok(o) = outcome_rx.try_recv() {
             if o.generation == current_gen {
@@ -1184,9 +1212,37 @@ mod tests {
         let a = ip(3);
         let mut live = LiveScheduler::new(Duration::from_millis(1000));
         let t0 = Instant::now();
-        live.try_dispatch(a, t0, Duration::ZERO).unwrap();
-        assert_eq!(live.try_dispatch(a, t0 + IN_FLIGHT_EXPIRY - Duration::from_millis(1), Duration::ZERO), None);
-        assert!(live.try_dispatch(a, t0 + IN_FLIGHT_EXPIRY, Duration::ZERO).is_some());
+        let ticket = live.try_dispatch(a, t0, Duration::ZERO).unwrap();
+        let started = t0 + Duration::from_secs(5);
+        live.mark_started(a, ticket, started);
+        assert_eq!(live.try_dispatch(a, started + IN_FLIGHT_EXPIRY - Duration::from_millis(1), Duration::ZERO), None);
+        assert!(live.try_dispatch(a, started + IN_FLIGHT_EXPIRY, Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn queued_probe_keeps_its_booking_however_long_the_backlog() {
+        let a = ip(4);
+        let mut live = LiveScheduler::new(Duration::from_millis(1000));
+        let t0 = Instant::now();
+        let ticket = live.try_dispatch(a, t0, Duration::ZERO).unwrap();
+
+        // Still queued long after the expiry window: no second probe may be booked.
+        let late = t0 + IN_FLIGHT_EXPIRY * 10;
+        assert_eq!(live.try_dispatch(a, late, Duration::ZERO), None);
+
+        // A start notice for a stale ticket does not start the clock.
+        live.mark_started(a, ticket + 1000, late);
+        assert_eq!(live.try_dispatch(a, late + IN_FLIGHT_EXPIRY * 2, Duration::ZERO), None);
+
+        // Once a worker starts it, the expiry runs from the start time, and the first start
+        // notice wins.
+        live.mark_started(a, ticket, late);
+        live.mark_started(a, ticket, late + Duration::from_secs(30));
+        assert_eq!(live.try_dispatch(a, late + IN_FLIGHT_EXPIRY - Duration::from_millis(1), Duration::ZERO), None);
+
+        // The outcome releases it normally.
+        assert!(live.complete(a, ticket));
+        assert!(live.try_dispatch(a, late + IN_FLIGHT_EXPIRY, Duration::ZERO).is_some());
     }
 
     #[test]
