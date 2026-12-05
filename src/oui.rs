@@ -1,199 +1,16 @@
-/// Compact offline IEEE OUI vendor lookup table (sorted by 24-bit prefix).
-/// Covers the most prevalent networking, server, workstation, virtualization,
-/// homelab, and IoT hardware manufacturers with near-zero binary footprint.
-const OUI_TABLE: &[(u32, &str)] = &[
-    (0x00000C, "Cisco"),
-    (0x000142, "Cisco"),
-    (0x000393, "Apple"),
-    (0x000420, "Logitech"),
-    (0x00045A, "Linksys"),
-    (0x000569, "VMware"),
-    (0x00090F, "Fortinet"),
-    (0x000C29, "VMware"),
-    (0x000D3A, "Microsoft"),
-    (0x000E58, "Sonos"),
-    (0x001018, "Broadcom"),
-    (0x001132, "Synology"),
-    (0x001310, "Linksys"),
-    (0x001422, "Dell"),
-    (0x00155D, "Microsoft Hyper-V"),
-    (0x00163E, "Xen / Virtual"),
-    (0x001788, "Philips Hue"),
-    (0x0018FE, "HPE"),
-    (0x001A11, "Google"),
-    (0x001B21, "Intel"),
-    (0x001B63, "Apple"),
-    (0x001C14, "VMware"),
-    (0x001D0F, "TP-Link"),
-    (0x001E58, "D-Link"),
-    (0x001F29, "HPE"),
-    (0x00215A, "HPE"),
-    (0x00226B, "Cisco"),
-    (0x0023AE, "Dell"),
-    (0x00248C, "ASUS"),
-    (0x002590, "Supermicro"),
-    (0x0026B9, "Dell"),
-    (0x005056, "VMware"),
-    (0x0050F2, "Microsoft"),
-    (0x008077, "Brother"),
-    (0x0090A9, "Western Digital"),
-    (0x00A098, "NetApp"),
-    (0x00D0B7, "Intel"),
-    (0x00E04C, "Realtek"),
-    (0x0418D6, "Ubiquiti"),
-    (0x04421A, "ASUS"),
-    (0x04D9F5, "ASUS"),
-    (0x080027, "VirtualBox"),
-    (0x089E01, "Quanta"),
-    (0x0C4DE9, "Apple"),
-    (0x0C8063, "TP-Link"),
-    (0x0C9D92, "ASUS"),
-    (0x10BF48, "ASUS"),
-    (0x1422DB, "Dell"),
-    (0x149182, "Belkin"),
-    (0x14CC20, "TP-Link"),
-    (0x1866DA, "Dell"),
-    (0x18E829, "Ubiquiti"),
-    (0x1C1B0D, "Gigabyte"),
-    (0x1C697A, "Elitegroup"),
-    (0x204747, "Dell"),
-    (0x208984, "Compal"),
-    (0x240A64, "Espressif"),
-    (0x244BFE, "ASUS"),
-    (0x245EBE, "QNAP"),
-    (0x24A43C, "Ubiquiti"),
-    (0x286FB9, "Nokia"),
-    (0x28CDC1, "Raspberry Pi"),
-    (0x2C5491, "Microsoft"),
-    (0x2CF05D, "Micro-Star (MSI)"),
-    (0x3085A9, "ASUS"),
-    (0x30B5C2, "TP-Link"),
-    (0x3417EB, "Dell"),
-    (0x3497F6, "ASUS"),
-    (0x38D547, "ASUS"),
-    (0x3C22FB, "Apple"),
-    (0x3C5AB4, "Google"),
-    (0x3C7C3F, "ASUS"),
-    (0x3CECEF, "Supermicro"),
-    (0x408D5C, "Gigabyte"),
-    (0x40A8F0, "HPE"),
-    (0x443839, "Cumulus"),
-    (0x44D9E7, "Ubiquiti"),
-    (0x482254, "TP-Link"),
-    (0x485B39, "ASUS"),
-    (0x48A98A, "MikroTik"),
-    (0x4C5E0C, "MikroTik"),
-    (0x4CEDFB, "ASUS"),
-    (0x503EAA, "TP-Link"),
-    (0x50465D, "ASUS"),
-    (0x50EBF6, "ASUS"),
-    (0x525400, "QEMU / KVM"),
-    (0x5404A6, "ASUS"),
-    (0x54B203, "Pegatron"),
-    (0x581122, "ASUS"),
-    (0x589CFC, "FreeBSD / bhyve"),
-    (0x5C4979, "AVM Fritz"),
-    (0x5CF9DD, "Dell"),
-    (0x6045CB, "ASUS"),
-    (0x60A44C, "ASUS"),
-    (0x646266, "MikroTik"),
-    (0x6805CA, "Intel"),
-    (0x6854FD, "Amazon"),
-    (0x68D79A, "Ubiquiti"),
-    (0x6C2B59, "Dell"),
-    (0x6C3B6B, "MikroTik"),
-    (0x704D7B, "ASUS"),
-    (0x7085C2, "ASRock"),
-    (0x708BCD, "ASUS"),
-    (0x7483C2, "Ubiquiti"),
-    (0x74ACB9, "Ubiquiti"),
-    (0x74D435, "Gigabyte"),
-    (0x74DA38, "Edimax"),
-    (0x784558, "Ubiquiti"),
-    (0x788A20, "Ubiquiti"),
-    (0x7C10C9, "ASUS"),
-    (0x7C2EDD, "Samsung"),
-    (0x802AA8, "Ubiquiti"),
-    (0x80EE73, "Shuttle"),
-    (0x8416F9, "TP-Link"),
-    (0x843835, "Apple"),
-    (0x88D7F6, "ASUS"),
-    (0x8C8590, "Apple"),
-    (0x9009D0, "Synology"),
-    (0x902B34, "Gigabyte"),
-    (0x909F33, "EFM Networks"),
-    (0x90B11C, "Dell"),
-    (0x90E2BA, "Intel"),
-    (0x941882, "HPE"),
-    (0x94DE80, "Gigabyte"),
-    (0x98DED0, "TP-Link"),
-    (0x9C5C8E, "ASUS"),
-    (0x9C6B00, "ASRock"),
-    (0xA0369F, "Intel"),
-    (0xA44CC8, "Dell"),
-    (0xA45E60, "Apple"),
-    (0xA483E7, "Apple"),
-    (0xA85E45, "ASUS"),
-    (0xA8A159, "ASRock"),
-    (0xAC1F6B, "Supermicro"),
-    (0xAC220B, "ASUS"),
-    (0xAC84C6, "TP-Link"),
-    (0xAC9E17, "ASUS"),
-    (0xB06EBF, "ASUS"),
-    (0xB42E99, "Gigabyte"),
-    (0xB4FBE4, "Ubiquiti"),
-    (0xB827EB, "Raspberry Pi"),
-    (0xB8AEED, "ECS"),
-    (0xB8CA3A, "Dell"),
-    (0xBC2411, "Proxmox VE"),
-    (0xBC5FF4, "ASRock"),
-    (0xBC9911, "Zyxel"),
-    (0xBCAEC5, "ASUS"),
-    (0xC025E9, "TP-Link"),
-    (0xC03FD5, "ECS"),
-    (0xC05627, "Belkin"),
-    (0xC4AD34, "MikroTik"),
-    (0xC83A35, "Tenda"),
-    (0xC86000, "ASUS"),
-    (0xC87F54, "ASUS"),
-    (0xCC2DE0, "MikroTik"),
-    (0xCC40D0, "Netgear"),
-    (0xD05099, "ASRock"),
-    (0xD05349, "Apple"),
-    (0xD43D7E, "Micro-Star (MSI)"),
-    (0xD45D64, "ASUS"),
-    (0xD4CA6D, "MikroTik"),
-    (0xD83ADD, "Raspberry Pi"),
-    (0xD850E6, "ASUS"),
-    (0xD85ED3, "Gigabyte"),
-    (0xDC2C6E, "MikroTik"),
-    (0xDC9FDB, "Ubiquiti"),
-    (0xDCA632, "Raspberry Pi"),
-    (0xE03F49, "ASUS"),
-    (0xE063DA, "Ubiquiti"),
-    (0xE0D55E, "Gigabyte"),
-    (0xE45F01, "Raspberry Pi"),
-    (0xE48D8C, "MikroTik"),
-    (0xE840F2, "Pegatron"),
-    (0xE89F80, "TP-Link"),
-    (0xEC086B, "TP-Link"),
-    (0xEC4118, "Xiaomi"),
-    (0xF02F74, "ASUS"),
-    (0xF07959, "ASUS"),
-    (0xF09FC2, "Ubiquiti"),
-    (0xF44D30, "ECS"),
-    (0xF46D04, "ASUS"),
-    (0xF492BF, "Ubiquiti"),
-    (0xF4F26D, "TP-Link"),
-    (0xF832E4, "ASUS"),
-    (0xFC3497, "ASUS"),
-    (0xFCECDA, "Ubiquiti"),
-];
+//! Offline IEEE OUI vendor lookup.
+//!
+//! The table itself lives in `oui_data.rs`, generated by `tools/gen_oui.py` from the IEEE MA-L
+//! registry for a curated set of networking, server, workstation, virtualization, camera,
+//! printer and IoT vendors. Prefixes are stored in a sorted `u32` array with a parallel
+//! one-byte vendor index, so ~8k prefixes cost about 40 KB.
+
+use crate::oui_data::{OUI_PREFIXES, OUI_VENDOR, VENDOR_NAMES};
 
 pub fn lookup_vendor(mac: &str) -> Option<&'static str> {
     let mut bytes = [0u8; 3];
     let mut idx = 0;
-    for part in mac.split(|c| c == ':' || c == '-') {
+    for part in mac.split([':', '-']) {
         if idx >= 3 {
             break;
         }
@@ -204,8 +21,8 @@ pub fn lookup_vendor(mac: &str) -> Option<&'static str> {
         return None;
     }
     let prefix = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | (bytes[2] as u32);
-    if let Ok(pos) = OUI_TABLE.binary_search_by_key(&prefix, |&(k, _)| k) {
-        return Some(OUI_TABLE[pos].1);
+    if let Ok(pos) = OUI_PREFIXES.binary_search(&prefix) {
+        return VENDOR_NAMES.get(OUI_VENDOR[pos] as usize).copied();
     }
     // Check locally administered bit (bit 1 of first octet): randomized mobile / VM MAC
     if (bytes[0] & 0x02) != 0 && (bytes[0] & 0x01) == 0 {
@@ -214,17 +31,45 @@ pub fn lookup_vendor(mac: &str) -> Option<&'static str> {
     None
 }
 
+/// Every vendor name the table can return (excluding the "Local / Randomized" fallback).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn vendor_names() -> impl Iterator<Item = &'static str> {
+    VENDOR_NAMES.iter().copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn table_is_sorted_and_looks_up() {
-        for w in OUI_TABLE.windows(2) {
-            assert!(w[0].0 < w[1].0, "OUI table unsorted at {:06X}", w[0].0);
+    fn table_is_sorted_and_consistent() {
+        assert_eq!(OUI_PREFIXES.len(), OUI_VENDOR.len());
+        for w in OUI_PREFIXES.windows(2) {
+            assert!(w[0] < w[1], "OUI table unsorted at {:06X}", w[0]);
         }
+        assert!(OUI_PREFIXES.iter().all(|&p| p <= 0xFF_FFFF));
+        assert!(OUI_VENDOR.iter().all(|&v| (v as usize) < VENDOR_NAMES.len()));
+    }
+
+    #[test]
+    fn looks_up_registered_prefixes() {
         assert_eq!(lookup_vendor("dc:a6:32:11:22:33"), Some("Raspberry Pi"));
         assert_eq!(lookup_vendor("00-15-5D-01-02-03"), Some("Microsoft Hyper-V"));
+        assert_eq!(lookup_vendor("00:0c:29:aa:bb:cc"), Some("VMware"));
+        assert_eq!(lookup_vendor("ac:cc:8e:00:00:01"), Some("Axis"));
+        assert_eq!(lookup_vendor("ec:71:db:00:00:01"), Some("Reolink"));
         assert_eq!(lookup_vendor("02:aa:bb:cc:dd:ee"), Some("Local / Randomized"));
+        assert_eq!(lookup_vendor("nonsense"), None);
+    }
+
+    #[test]
+    fn previously_misattributed_prefixes_are_correct() {
+        // The hand-written table this replaced had these wrong.
+        assert_eq!(lookup_vendor("14:22:db:00:00:01"), Some("eero"));
+        assert_eq!(lookup_vendor("24:0a:64:00:00:01"), Some("AzureWave"));
+        assert_eq!(lookup_vendor("d0:53:49:00:00:01"), Some("Lite-On"));
+        assert_eq!(lookup_vendor("e8:9f:80:00:00:01"), Some("Belkin"));
+        // 64:62:66 is an IEEE MA-M block shared by many small vendors, not MikroTik.
+        assert_ne!(lookup_vendor("64:62:66:00:00:01"), Some("MikroTik"));
     }
 }

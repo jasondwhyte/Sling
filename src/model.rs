@@ -115,6 +115,10 @@ pub struct AppConfig {
     /// Hostname / MAC / vendor discovery runs regardless.
     #[serde(default = "default_true")]
     pub service_scan: bool,
+    /// During discovery sweeps, try a quick TCP connect (443/80/22/445) on addresses that did
+    /// not answer ICMP, to find hosts behind ICMP-blocking firewalls.
+    #[serde(default = "default_true")]
+    pub tcp_sweep_fallback: bool,
 }
 
 /// Deserialize the annotation map, dropping entries whose key is not a valid IP address so a
@@ -306,6 +310,8 @@ pub struct HostTelemetry {
     // Enrichment fields
     pub enriched: bool,
     pub enriching: bool,
+    /// When the last enrichment result was applied; drives periodic re-enrichment.
+    pub enriched_at: Option<Instant>,
     pub hostname: Option<String>,
     pub mac: Option<String>,
     pub vendor: Option<String>,
@@ -344,6 +350,7 @@ impl HostTelemetry {
             ever_seen: false,
             enriched: false,
             enriching: false,
+            enriched_at: None,
             // Only discovered names (mDNS, NetBIOS, reverse DNS) belong here; the user's
             // label stays in `input_label` so it is never mistaken for a discovered name.
             hostname: None,
@@ -444,6 +451,18 @@ impl HostTelemetry {
         }
     }
 
+    /// Re-derive `device_kind` from what is currently known about the host (ports, vendor,
+    /// discovered hostname, falling back to the user's label).
+    pub fn refresh_device_kind(&mut self) {
+        self.device_kind = classify_device(
+            self.ip,
+            self.is_explicit_endpoint,
+            &self.open_ports,
+            self.vendor.as_deref(),
+            self.hostname.as_deref().or(self.input_label.as_deref()),
+        );
+    }
+
     /// Best human-facing name: user alias, then the label typed with the target,
     /// then a discovered hostname. User-supplied names always win over the network.
     pub fn display_name<'a>(&'a self, annotation: Option<&'a HostAnnotation>) -> &'a str {
@@ -507,6 +526,42 @@ pub fn service_name(port: u16) -> &'static str {
     }
 }
 
+/// Vendors (as named in `oui.rs`) whose devices are almost always of one kind.
+const PRINTER_VENDORS: &[&str] = &["brother", "epson", "canon", "lexmark", "xerox", "ricoh", "kyocera"];
+const CAMERA_VENDORS: &[&str] = &["hikvision", "dahua", "axis", "reolink", "ring"];
+const NAS_VENDORS: &[&str] = &["synology", "qnap"];
+const ROUTER_VENDORS: &[&str] = &[
+    "ubiquiti", "mikrotik", "cisco", "netgear", "tp-link", "fortinet", "juniper", "palo alto",
+    "zyxel", "avm fritz", "sonicwall", "watchguard",
+];
+
+/// Hostname / label words that identify a device kind.
+const PRINTER_WORDS: &[&str] = &["printer", "mfp", "laserjet", "officejet", "deskjet"];
+const CAMERA_WORDS: &[&str] = &["cam", "camera", "ipcam", "nvr", "dvr", "doorbell"];
+const NAS_WORDS: &[&str] = &["nas", "diskstation", "truenas", "unraid"];
+const ROUTER_WORDS: &[&str] = &["gateway", "gw", "router", "rtr", "fw", "firewall", "pfsense", "opnsense"];
+
+/// True when `vendor` (an `oui.rs` vendor name) is one of `names`, compared case-insensitively
+/// as a whole name, so "Ring" never matches a vendor that merely contains those letters.
+fn vendor_is(vendor: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| vendor.eq_ignore_ascii_case(n))
+}
+
+/// True when some word of `name` is one of `words`, optionally followed by digits
+/// (`cam`, `cam2`, `office-printer01`). Words are split on anything that is not a letter or
+/// digit, so `cameron-laptop` or `financeserver` never match `cam` or `nas`.
+fn has_word(name: &str, words: &[&str]) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            let w = w.to_ascii_lowercase();
+            words.iter().any(|kw| {
+                w.strip_prefix(kw)
+                    .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+            })
+        })
+}
+
 pub fn classify_device(
     ip: IpAddr,
     is_explicit_endpoint: bool,
@@ -519,35 +574,23 @@ pub fn classify_device(
     }
 
     let has = |p: u16| open_ports.contains(&p);
-    let vendor_l = vendor.unwrap_or("").to_ascii_lowercase();
-    let host_l = hostname.unwrap_or("").to_ascii_lowercase();
+    let vendor = vendor.unwrap_or("");
+    let host = hostname.unwrap_or("");
 
-    if has(631) || vendor_l.contains("brother") || vendor_l.contains("epson") || vendor_l.contains("canon") || host_l.contains("printer") {
+    if has(631) || vendor_is(vendor, PRINTER_VENDORS) || has_word(host, PRINTER_WORDS) {
         return DeviceKind::Printer;
     }
-    if has(554) || vendor_l.contains("hikvision") || vendor_l.contains("axis") || vendor_l.contains("reolink") || vendor_l.contains("ring") || host_l.contains("cam") {
+    if has(554) || vendor_is(vendor, CAMERA_VENDORS) || has_word(host, CAMERA_WORDS) {
         return DeviceKind::Media;
     }
-    if has(548) || (has(5000) && (has(445) || has(22))) || vendor_l.contains("synology") || vendor_l.contains("qnap") || host_l.contains("nas") {
+    if has(548) || (has(5000) && (has(445) || has(22))) || vendor_is(vendor, NAS_VENDORS) || has_word(host, NAS_WORDS) {
         return DeviceKind::Nas;
     }
     if has(3389) || (has(445) && has(139) && !has(22)) {
         return DeviceKind::Windows;
     }
     let is_dot1 = matches!(ip, IpAddr::V4(v4) if v4.octets()[3] == 1 || v4.octets()[3] == 254);
-    if (is_dot1 && (has(53) || has(80) || has(443)))
-        || vendor_l.contains("ubiquiti")
-        || vendor_l.contains("mikrotik")
-        || vendor_l.contains("cisco")
-        || vendor_l.contains("netgear")
-        || vendor_l.contains("tp-link")
-        || vendor_l.contains("fortinet")
-        || vendor_l.contains("juniper")
-        || vendor_l.contains("palo alto")
-        || host_l.contains("gateway")
-        || host_l.contains("router")
-        || host_l.contains("fw")
-    {
+    if (is_dot1 && (has(53) || has(80) || has(443))) || vendor_is(vendor, ROUTER_VENDORS) || has_word(host, ROUTER_WORDS) {
         return DeviceKind::Router;
     }
     if has(22) {
@@ -730,5 +773,58 @@ mod tests {
         assert!(json.contains(r#""service_scan":false"#), "{}", json);
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(!back.service_scan);
+    }
+
+    fn lan(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, last))
+    }
+
+    #[test]
+    fn hostname_keywords_match_whole_words_only() {
+        let kind = |name: &str| classify_device(lan(40), false, &[], None, Some(name));
+        assert_eq!(kind("cameron-laptop"), DeviceKind::Unknown);
+        assert_eq!(kind("financeserver"), DeviceKind::Unknown);
+        assert_eq!(kind("swiftfwd"), DeviceKind::Unknown);
+        assert_eq!(kind("garage-cam"), DeviceKind::Media);
+        assert_eq!(kind("CAM2.local"), DeviceKind::Media);
+        assert_eq!(kind("office-printer01"), DeviceKind::Printer);
+        assert_eq!(kind("nas.lan"), DeviceKind::Nas);
+        assert_eq!(kind("edge-fw1"), DeviceKind::Router);
+        assert_eq!(kind("core_gateway"), DeviceKind::Router);
+    }
+
+    #[test]
+    fn vendor_keywords_match_whole_vendor_names() {
+        let kind = |vendor: &str| classify_device(lan(41), false, &[], Some(vendor), None);
+        assert_eq!(kind("Ring"), DeviceKind::Media);
+        assert_eq!(kind("Hikvision"), DeviceKind::Media);
+        assert_eq!(kind("Epson"), DeviceKind::Printer);
+        assert_eq!(kind("Juniper"), DeviceKind::Router);
+        assert_eq!(kind("Palo Alto"), DeviceKind::Router);
+        assert_eq!(kind("Synology"), DeviceKind::Nas);
+        // Substrings of a vendor name are not matches.
+        assert_eq!(kind("Behringer"), DeviceKind::Unknown);
+        assert_eq!(kind("Ciscoe"), DeviceKind::Unknown);
+    }
+
+    #[test]
+    fn every_classifier_vendor_exists_in_the_oui_table() {
+        let known: std::collections::HashSet<String> =
+            crate::oui::vendor_names().map(|v| v.to_ascii_lowercase()).collect();
+        for list in [PRINTER_VENDORS, CAMERA_VENDORS, NAS_VENDORS, ROUTER_VENDORS] {
+            for v in list {
+                assert!(known.contains(*v), "classifier vendor '{}' is not in the OUI table", v);
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_device_kind_uses_label_when_no_hostname() {
+        let mut h = HostTelemetry::from_entry(&entry([192, 168, 1, 50], true, Some("Back door cam")));
+        h.refresh_device_kind();
+        assert_eq!(h.device_kind, DeviceKind::Media);
+        h.hostname = Some("desk-01".into());
+        h.refresh_device_kind();
+        assert_eq!(h.device_kind, DeviceKind::Unknown);
     }
 }

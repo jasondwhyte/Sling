@@ -6,6 +6,7 @@ pub mod probe;
 use crate::engine::enrich::enrich_host;
 use crate::engine::probe::{hybrid_probe, icmp_only_probe, icmp_mode_label, read_arp_table, tcp_rtt_probe};
 use crate::model::{CompiledProfile, EngineSnapshot, HostStatus, HostTelemetry, ProbeMethod};
+use crate::oui::lookup_vendor;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +23,34 @@ const MAX_LIVE_BACKOFF: Duration = Duration::from_secs(30);
 /// Safety net: a live/turbo probe whose outcome never arrived (e.g. a worker panicked) stops
 /// blocking its host after this long.
 const IN_FLIGHT_EXPIRY: Duration = Duration::from_secs(60);
+/// Reachable hosts are re-enriched (hostname, open ports) once their last enrichment is older
+/// than this, so names and services do not stay frozen at first discovery.
+const RE_ENRICH_AFTER: Duration = Duration::from_secs(30 * 60);
+/// How often the OS ARP table is re-read for MAC / vendor discovery.
+const ARP_REFRESH_EVERY: Duration = Duration::from_secs(4);
+
+/// Runtime-adjustable engine settings (mirrors the corresponding `AppConfig` fields).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineSettings {
+    pub live_interval_ms: u64,
+    /// Period of the background discovery sweep; 0 disables it.
+    pub background_sweep_secs: u64,
+    /// Probe signature TCP ports during enrichment.
+    pub service_scan: bool,
+    /// Phase B of a sweep: TCP connect fallback on addresses that did not answer ICMP.
+    pub tcp_sweep_fallback: bool,
+}
+
+impl EngineSettings {
+    pub fn from_config(cfg: &crate::model::AppConfig) -> Self {
+        Self {
+            live_interval_ms: cfg.live_interval_ms,
+            background_sweep_secs: cfg.background_sweep_secs,
+            service_scan: cfg.service_scan,
+            tcp_sweep_fallback: cfg.tcp_sweep_fallback,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum EngineCommand {
@@ -29,6 +58,7 @@ pub enum EngineCommand {
     TriggerSweep,
     SetPaused(bool),
     SetFocusedHost(Option<IpAddr>),
+    UpdateSettings(EngineSettings),
     Shutdown,
 }
 
@@ -39,20 +69,13 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    /// Start the coordinator thread. `service_scan` controls whether enrichment probes
-    /// signature TCP ports (see `AppConfig::service_scan`).
-    pub fn spawn(
-        initial: CompiledProfile,
-        live_interval_ms: u64,
-        background_sweep_secs: u64,
-        service_scan: bool,
-    ) -> Self {
-        let live_interval_ms = effective_live_interval_ms(live_interval_ms);
+    /// Start the coordinator thread with the given profile and settings.
+    pub fn spawn(initial: CompiledProfile, settings: EngineSettings) -> Self {
         let (tx, rx) = mpsc::channel::<EngineCommand>();
         let alive = Arc::new(AtomicBool::new(true));
         let mut initial_snap = build_snapshot_from_compiled(&initial);
         initial_snap.icmp_mode_label = icmp_mode_label();
-        initial_snap.service_scan = service_scan;
+        initial_snap.service_scan = settings.service_scan;
         let snapshot = Arc::new(RwLock::new(initial_snap));
 
         let snap_clone = Arc::clone(&snapshot);
@@ -61,15 +84,7 @@ impl EngineHandle {
         thread::Builder::new()
             .name("sling-coordinator".into())
             .spawn(move || {
-                run_coordinator(
-                    rx,
-                    snap_clone,
-                    alive_clone,
-                    initial,
-                    live_interval_ms,
-                    background_sweep_secs,
-                    service_scan,
-                );
+                run_coordinator(rx, snap_clone, alive_clone, initial, settings);
             })
             .expect("failed to spawn coordinator thread");
 
@@ -157,53 +172,112 @@ impl JobKind {
     }
 }
 
-/// Lightweight bounded job queue shared by worker threads (zero tokio overhead).
-struct WorkQueue<T> {
-    queue: Mutex<VecDeque<T>>,
+/// Storage behind a `WorkQueue`: decides the order in which queued jobs are handed out.
+trait Backlog: Default {
+    type Item;
+    fn next(&mut self) -> Option<Self::Item>;
+    fn clear(&mut self);
+}
+
+/// Plain FIFO (enrichment jobs).
+impl<T> Backlog for VecDeque<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.pop_front()
+    }
+    fn clear(&mut self) {
+        VecDeque::clear(self)
+    }
+}
+
+/// Probe jobs in three lanes so one kind of work cannot starve another:
+///
+/// - `urgent`: the inspected host's turbo pulse and the first pulse of explicit endpoints;
+///   always served first (at most a handful of jobs at a time).
+/// - `live` and `sweep`: served alternately while both have work, so a large profile's live
+///   pulses (which can each hold a worker for over a second on a down host) never stall a
+///   discovery sweep, and a sweep never stalls live monitoring.
+#[derive(Debug, Default)]
+struct ProbeLanes {
+    urgent: VecDeque<ProbeJob>,
+    live: VecDeque<ProbeJob>,
+    sweep: VecDeque<ProbeJob>,
+    sweep_turn: bool,
+}
+
+impl ProbeLanes {
+    fn lane_mut(&mut self, lane: Lane) -> &mut VecDeque<ProbeJob> {
+        match lane {
+            Lane::Urgent => &mut self.urgent,
+            Lane::Live => &mut self.live,
+            Lane::Sweep => &mut self.sweep,
+        }
+    }
+}
+
+impl Backlog for ProbeLanes {
+    type Item = ProbeJob;
+    fn next(&mut self) -> Option<ProbeJob> {
+        if let Some(job) = self.urgent.pop_front() {
+            return Some(job);
+        }
+        let take_sweep = !self.sweep.is_empty() && (self.sweep_turn || self.live.is_empty());
+        let job = if take_sweep {
+            self.sweep.pop_front()
+        } else {
+            self.live.pop_front()
+        };
+        if job.is_some() {
+            self.sweep_turn = !take_sweep;
+        }
+        job
+    }
+    fn clear(&mut self) {
+        self.urgent.clear();
+        self.live.clear();
+        self.sweep.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Urgent,
+    Live,
+    Sweep,
+}
+
+/// Job queue shared by worker threads (zero tokio overhead).
+struct WorkQueue<B> {
+    backlog: Mutex<B>,
     cv: Condvar,
     closed: AtomicBool,
 }
 
-impl<T> WorkQueue<T> {
+impl<B: Backlog> WorkQueue<B> {
     fn new() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
+            backlog: Mutex::new(B::default()),
             cv: Condvar::new(),
             closed: AtomicBool::new(false),
         }
     }
 
-    fn push(&self, item: T) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.push_back(item);
-            self.cv.notify_one();
-        }
-    }
-
-    fn push_front(&self, item: T) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.push_front(item);
-            self.cv.notify_one();
-        }
+    /// Runs `f` on the backlog (to add or drop jobs) and wakes idle workers.
+    fn update<R>(&self, f: impl FnOnce(&mut B) -> R) -> Option<R> {
+        let mut q = self.backlog.lock().ok()?;
+        let r = f(&mut q);
+        self.cv.notify_all();
+        Some(r)
     }
 
     fn clear(&self) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.clear();
-        }
+        self.update(|q| q.clear());
     }
 
-    /// Keeps only the queued items for which `keep` returns true.
-    fn retain<F: FnMut(&T) -> bool>(&self, keep: F) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.retain(keep);
-        }
-    }
-
-    fn pop(&self) -> Option<T> {
-        let mut q = self.queue.lock().ok()?;
+    fn pop(&self) -> Option<B::Item> {
+        let mut q = self.backlog.lock().ok()?;
         loop {
-            if let Some(item) = q.pop_front() {
+            if let Some(item) = q.next() {
                 return Some(item);
             }
             if self.closed.load(Ordering::Relaxed) {
@@ -219,12 +293,29 @@ impl<T> WorkQueue<T> {
     }
 }
 
+impl<T> WorkQueue<VecDeque<T>> {
+    fn push(&self, item: T) {
+        self.update(|q| q.push_back(item));
+    }
+}
+
+impl WorkQueue<ProbeLanes> {
+    fn push(&self, lane: Lane, job: ProbeJob) {
+        self.update(|q| q.lane_mut(lane).push_back(job));
+    }
+
+    fn push_all(&self, lane: Lane, jobs: impl IntoIterator<Item = ProbeJob>) {
+        self.update(|q| q.lane_mut(lane).extend(jobs));
+    }
+}
+
+type ProbeQueue = WorkQueue<ProbeLanes>;
+type EnrichQueue = WorkQueue<VecDeque<EnrichJob>>;
+
 #[derive(Debug)]
 struct EnrichJob {
     generation: u64,
     ip: IpAddr,
-    is_explicit: bool,
-    existing_label: Option<String>,
 }
 
 struct ProbeOutcome {
@@ -425,6 +516,10 @@ impl LiveScheduler {
         self.base
     }
 
+    fn set_base(&mut self, base: Duration) {
+        self.base = base;
+    }
+
     /// Live interval for a host: the base interval unless the host is Down, in which case it
     /// doubles per consecutive loss beyond the second, capped at `max_backoff` (or the base
     /// interval, if that is larger).
@@ -492,7 +587,9 @@ impl LiveScheduler {
 }
 
 /// Applies one current-generation probe outcome to sweep / live bookkeeping and host telemetry.
-/// Returns an enrichment job when the host should be enriched.
+/// Returns an enrichment job when the host should be (re-)enriched: on first discovery, when
+/// a host comes back after being Down (it may be a different device now), and once its last
+/// enrichment is older than `RE_ENRICH_AFTER`.
 fn apply_outcome(
     outcome: &ProbeOutcome,
     sweep: &mut SweepTracker,
@@ -513,30 +610,88 @@ fn apply_outcome(
         return None;
     }
     let host = hosts.get_mut(&outcome.ip)?;
+    let was_down = host.status == HostStatus::Down;
     let became_seen = host.record_probe(outcome.rtt_ms, outcome.method, outcome.when);
-    if (became_seen || (host.ever_seen && !host.enriched)) && !host.enriching {
+    let reachable = host.status.is_reachable();
+    let recovered = was_down && reachable;
+    let stale = host
+        .enriched_at
+        .is_some_and(|t| outcome.when.saturating_duration_since(t) >= RE_ENRICH_AFTER);
+    let wanted = became_seen
+        || (host.ever_seen && !host.enriched)
+        || (host.enriched && reachable && (recovered || stale));
+    if wanted && !host.enriching {
         host.enriching = true;
         return Some(EnrichJob {
             generation: outcome.generation,
             ip: host.ip,
-            is_explicit: host.is_explicit_endpoint,
-            existing_label: host.input_label.clone(),
         });
     }
     None
+}
+
+/// Applies a finished enrichment to its host.
+fn apply_enrichment(res: enrich::EnrichmentResult, hosts: &mut HashMap<IpAddr, HostTelemetry>, now: Instant) {
+    let Some(host) = hosts.get_mut(&res.ip) else {
+        return;
+    };
+    // Keep a previously discovered name when this round's lookups came back empty (mDNS and
+    // NetBIOS are best-effort and often miss a reply).
+    if res.hostname.is_some() {
+        host.hostname = res.hostname;
+    }
+    if res.mac.is_some() {
+        host.mac = res.mac;
+        host.vendor = res.vendor;
+    }
+    host.open_ports = res.open_ports;
+    host.enriched = true;
+    host.enriching = false;
+    host.enriched_at = Some(now);
+    host.refresh_device_kind();
+}
+
+/// Copies fresh ARP entries onto discovered hosts. The first hosts to answer a sweep are
+/// enriched before the OS has resolved their MAC, so without this their MAC and vendor would
+/// stay blank. A MAC that changed (the address now belongs to another device) also marks the
+/// host for re-enrichment.
+fn apply_arp(arp: &HashMap<Ipv4Addr, String>, hosts: &mut HashMap<IpAddr, HostTelemetry>) {
+    for host in hosts.values_mut() {
+        let IpAddr::V4(v4) = host.ip else {
+            continue;
+        };
+        if !host.ever_seen {
+            continue;
+        }
+        let Some(mac) = arp.get(&v4) else {
+            continue;
+        };
+        if host.mac.as_deref() == Some(mac.as_str()) {
+            continue;
+        }
+        let replaced = host.mac.is_some();
+        host.mac = Some(mac.clone());
+        host.vendor = lookup_vendor(mac).map(str::to_string);
+        if replaced {
+            // Different device: its name and services are unknown until re-enriched.
+            host.enriched = false;
+        } else if host.enriched {
+            host.refresh_device_kind();
+        }
+    }
 }
 
 /// Kicks off a full CIDR sweep (Phase A ICMP blitz + immediate live pulse on explicit endpoints).
 /// Still-queued jobs of a previous sweep are dropped; queued live/turbo jobs are kept.
 fn start_sweep(
     snapshot: &RwLock<EngineSnapshot>,
-    queue: &WorkQueue<ProbeJob>,
+    queue: &ProbeQueue,
     sweep: &mut SweepTracker,
     live: &mut LiveScheduler,
     generation: u64,
     now: Instant,
 ) {
-    queue.retain(|job| !job.kind.is_sweep());
+    queue.update(|q| q.sweep.clear());
 
     let targets: Vec<(IpAddr, bool)> = if let Ok(guard) = snapshot.read() {
         guard
@@ -551,10 +706,11 @@ fn start_sweep(
     // Explicit endpoints always run full hybrid LivePulse immediately so WAN beacons never wait
     // (unless one is already queued or running for them).
     let mut cidr_ips = Vec::new();
+    let mut endpoint_jobs = Vec::new();
     for (ip, is_explicit) in targets {
         if is_explicit {
             if let Some(ticket) = live.try_dispatch(ip, now, Duration::ZERO) {
-                queue.push_front(ProbeJob {
+                endpoint_jobs.push(ProbeJob {
                     generation,
                     ip,
                     kind: JobKind::LivePulse,
@@ -566,21 +722,59 @@ fn start_sweep(
             cidr_ips.push(ip);
         }
     }
+    queue.push_all(Lane::Urgent, endpoint_jobs);
 
     let sweep_id = sweep.begin(cidr_ips.len(), now);
-    for ip in cidr_ips {
-        queue.push(ProbeJob {
+    queue.push_all(
+        Lane::Sweep,
+        cidr_ips.into_iter().map(|ip| ProbeJob {
             generation,
             ip,
             kind: JobKind::SweepIcmpBlitz,
             sweep_id,
             ticket: 0,
-        });
-    }
+        }),
+    );
     if let Ok(mut guard) = snapshot.write() {
         guard.sweep_in_progress = sweep.is_active();
         guard.sweep_progress = 0.0;
     }
+}
+
+/// Runs one probe job on the calling worker thread.
+fn run_probe(job: &ProbeJob) -> (Option<f32>, ProbeMethod) {
+    match job.kind {
+        JobKind::SweepIcmpBlitz => match icmp_only_probe(job.ip, Duration::from_millis(240)) {
+            Some(rtt) => (Some(rtt), ProbeMethod::Icmp),
+            None => (None, ProbeMethod::None),
+        },
+        JobKind::SweepTcpFallback => {
+            match tcp_rtt_probe(job.ip, &[443, 80, 22, 445], Duration::from_millis(120)) {
+                Some((rtt, m)) => (Some(rtt), m),
+                None => (None, ProbeMethod::None),
+            }
+        }
+        JobKind::LivePulse => hybrid_probe(
+            job.ip,
+            Duration::from_millis(450),
+            &[443, 80, 22, 445, 3389],
+            Duration::from_millis(160),
+        ),
+        JobKind::FocusedTurbo => hybrid_probe(
+            job.ip,
+            Duration::from_millis(220),
+            &[443, 80, 22, 445],
+            Duration::from_millis(120),
+        ),
+    }
+}
+
+fn refresh_arp_cache(arp_cache: &RwLock<HashMap<Ipv4Addr, String>>) -> HashMap<Ipv4Addr, String> {
+    let fresh = read_arp_table();
+    if let Ok(mut cache) = arp_cache.write() {
+        *cache = fresh.clone();
+    }
+    fresh
 }
 
 fn run_coordinator(
@@ -588,13 +782,12 @@ fn run_coordinator(
     snapshot: Arc<RwLock<EngineSnapshot>>,
     alive: Arc<AtomicBool>,
     initial: CompiledProfile,
-    live_interval_ms: u64,
-    background_sweep_secs: u64,
-    service_scan: bool,
+    mut settings: EngineSettings,
 ) {
     let generation = Arc::new(AtomicU64::new(1));
-    let probe_queue = Arc::new(WorkQueue::<ProbeJob>::new());
-    let enrich_queue = Arc::new(WorkQueue::<EnrichJob>::new());
+    let probe_queue = Arc::new(ProbeQueue::new());
+    let enrich_queue = Arc::new(EnrichQueue::new());
+    let service_scan = Arc::new(AtomicBool::new(settings.service_scan));
     let (outcome_tx, outcome_rx) = mpsc::channel::<ProbeOutcome>();
     // Workers report when they begin a live/turbo probe so the in-flight expiry clock runs from
     // the start of the probe, not from when it was queued.
@@ -620,36 +813,7 @@ fn run_coordinator(
                     if !job.kind.is_sweep() {
                         let _ = stx.send((job.ip, job.ticket, Instant::now()));
                     }
-                    let (rtt_ms, method) = match job.kind {
-                        JobKind::SweepIcmpBlitz => {
-                            if let Some(rtt) = icmp_only_probe(job.ip, Duration::from_millis(240)) {
-                                (Some(rtt), ProbeMethod::Icmp)
-                            } else {
-                                (None, ProbeMethod::None)
-                            }
-                        }
-                        JobKind::SweepTcpFallback => {
-                            if let Some((rtt, m)) =
-                                tcp_rtt_probe(job.ip, &[443, 80, 22, 445], Duration::from_millis(120))
-                            {
-                                (Some(rtt), m)
-                            } else {
-                                (None, ProbeMethod::None)
-                            }
-                        }
-                        JobKind::LivePulse => hybrid_probe(
-                            job.ip,
-                            Duration::from_millis(450),
-                            &[443, 80, 22, 445, 3389],
-                            Duration::from_millis(160),
-                        ),
-                        JobKind::FocusedTurbo => hybrid_probe(
-                            job.ip,
-                            Duration::from_millis(220),
-                            &[443, 80, 22, 445],
-                            Duration::from_millis(120),
-                        ),
-                    };
+                    let (rtt_ms, method) = run_probe(&job);
                     let _ = otx.send(ProbeOutcome {
                         generation: job.generation,
                         ip: job.ip,
@@ -673,6 +837,7 @@ fn run_coordinator(
         let gen = Arc::clone(&generation);
         let etx = enrich_tx.clone();
         let arp = Arc::clone(&arp_cache);
+        let scan = Arc::clone(&service_scan);
         if let Ok(h) = thread::Builder::new()
             .name(format!("sling-enrich-{}", idx))
             .spawn(move || {
@@ -680,17 +845,11 @@ fn run_coordinator(
                     if job.generation != gen.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let table: HashMap<Ipv4Addr, String> = arp
-                        .read()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
-                    let res = enrich_host(
-                        job.ip,
-                        job.is_explicit,
-                        job.existing_label.as_deref(),
-                        &table,
-                        service_scan,
-                    );
+                    let mac = match job.ip {
+                        IpAddr::V4(v4) => arp.read().ok().and_then(|t| t.get(&v4).cloned()),
+                        IpAddr::V6(_) => None,
+                    };
+                    let res = enrich_host(job.ip, mac, scan.load(Ordering::Relaxed));
                     let _ = etx.send((job.generation, res));
                 }
             })
@@ -704,7 +863,7 @@ fn run_coordinator(
     let mut current_gen = 1u64;
 
     let mut sweep = SweepTracker::new();
-    let mut live = LiveScheduler::new(Duration::from_millis(live_interval_ms));
+    let mut live = LiveScheduler::new(Duration::from_millis(effective_live_interval_ms(settings.live_interval_ms)));
     let mut last_live_tick = Instant::now() - Duration::from_secs(10);
     let mut last_arp_refresh = Instant::now();
     let mut probes_completed_window: VecDeque<Instant> = VecDeque::new();
@@ -726,7 +885,7 @@ fn run_coordinator(
                     sweep.cancel();
                     let mut new_snap = build_snapshot_from_compiled(&compiled);
                     new_snap.paused = paused;
-                    new_snap.service_scan = service_scan;
+                    new_snap.service_scan = settings.service_scan;
                     if let Ok(mut guard) = snapshot.write() {
                         *guard = new_snap;
                     }
@@ -757,6 +916,14 @@ fn run_coordinator(
                 EngineCommand::SetFocusedHost(ip) => {
                     focused_host = ip;
                 }
+                EngineCommand::UpdateSettings(next) => {
+                    settings = next;
+                    live.set_base(Duration::from_millis(effective_live_interval_ms(settings.live_interval_ms)));
+                    service_scan.store(settings.service_scan, Ordering::Relaxed);
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.service_scan = settings.service_scan;
+                    }
+                }
                 EngineCommand::Shutdown => {
                     alive.store(false, Ordering::SeqCst);
                     break;
@@ -768,14 +935,12 @@ fn run_coordinator(
             break;
         }
 
-        // 2. Periodically refresh OS ARP table (every 4s) for MAC/vendor discovery
+        // 2. Periodically refresh the OS ARP table for MAC/vendor discovery.
         let now = Instant::now();
-        if now.duration_since(last_arp_refresh) >= Duration::from_secs(4) {
+        let mut fresh_arp = None;
+        if now.duration_since(last_arp_refresh) >= ARP_REFRESH_EVERY {
             last_arp_refresh = now;
-            let fresh = read_arp_table();
-            if let Ok(mut cache) = arp_cache.write() {
-                *cache = fresh;
-            }
+            fresh_arp = Some(refresh_arp_cache(&arp_cache));
         }
 
         // 3. Apply incoming probe outcomes in a single batched write lock.
@@ -798,11 +963,15 @@ fn run_coordinator(
             }
         }
 
-        if !batched_outcomes.is_empty() || !batched_enrich.is_empty() {
+        if !batched_outcomes.is_empty() || !batched_enrich.is_empty() || fresh_arp.is_some() {
             let mut newly_discovered_for_enrich: Vec<EnrichJob> = Vec::new();
             let mut phase_b_list: Option<Vec<IpAddr>> = None;
 
             if let Ok(mut snap) = snapshot.write() {
+                if let Some(arp) = &fresh_arp {
+                    apply_arp(arp, &mut snap.hosts);
+                }
+
                 for outcome in &batched_outcomes {
                     probes_completed_window.push_back(outcome.when);
                     if let Some(job) = apply_outcome(outcome, &mut sweep, &mut live, &mut snap.hosts) {
@@ -811,60 +980,14 @@ fn run_coordinator(
                 }
 
                 // Transition from Phase A -> Phase B TCP fallback once Phase A completes
-                phase_b_list = sweep.advance(!paused);
+                phase_b_list = sweep.advance(!paused && settings.tcp_sweep_fallback);
 
-                // Apply enrichment results
+                let enriched_now = Instant::now();
                 for res in batched_enrich {
-                    if let Some(host) = snap.hosts.get_mut(&res.ip) {
-                        if res.hostname.is_some() {
-                            host.hostname = res.hostname;
-                        }
-                        if res.mac.is_some() {
-                            host.mac = res.mac;
-                        }
-                        if res.vendor.is_some() {
-                            host.vendor = res.vendor;
-                        }
-                        host.open_ports = res.open_ports;
-                        host.device_kind = res.device_kind;
-                        host.enriched = true;
-                        host.enriching = false;
-                    }
+                    apply_enrichment(res, &mut snap.hosts, enriched_now);
                 }
 
-                // Recompute aggregate counters & median RTT
-                let mut alive_c = 0usize;
-                let mut deg_c = 0usize;
-                let mut down_c = 0usize;
-                let mut rtts = Vec::new();
-                for h in snap.hosts.values() {
-                    match h.status {
-                        HostStatus::Alive => {
-                            alive_c += 1;
-                            if let Some(r) = h.last_rtt_ms {
-                                rtts.push(r);
-                            }
-                        }
-                        HostStatus::Degraded => {
-                            deg_c += 1;
-                            if let Some(r) = h.last_rtt_ms {
-                                rtts.push(r);
-                            }
-                        }
-                        HostStatus::Down => down_c += 1,
-                        HostStatus::Unknown => {}
-                    }
-                }
-                rtts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                snap.alive_count = alive_c;
-                snap.degraded_count = deg_c;
-                snap.down_count = down_c;
-                snap.median_rtt_ms = if rtts.is_empty() {
-                    None
-                } else {
-                    Some(rtts[rtts.len() / 2])
-                };
-
+                recompute_aggregates(&mut snap);
                 snap.sweep_in_progress = sweep.is_active();
                 snap.sweep_progress = sweep.progress();
 
@@ -882,20 +1005,22 @@ fn run_coordinator(
 
             if let Some(list) = phase_b_list {
                 // Refresh ARP table right after Phase A blitz so LAN MACs are hot!
-                let fresh_arp = read_arp_table();
-                if let Ok(mut cache) = arp_cache.write() {
-                    *cache = fresh_arp;
+                let arp = refresh_arp_cache(&arp_cache);
+                last_arp_refresh = Instant::now();
+                if let Ok(mut snap) = snapshot.write() {
+                    apply_arp(&arp, &mut snap.hosts);
                 }
                 let sweep_id = sweep.id();
-                for ip in list {
-                    probe_queue.push(ProbeJob {
+                probe_queue.push_all(
+                    Lane::Sweep,
+                    list.into_iter().map(|ip| ProbeJob {
                         generation: current_gen,
                         ip,
                         kind: JobKind::SweepTcpFallback,
                         sweep_id,
                         ticket: 0,
-                    });
-                }
+                    }),
+                );
             }
 
             // Enqueue enrichment jobs outside snapshot lock
@@ -911,13 +1036,16 @@ fn run_coordinator(
             // Turbo 250ms pulse on currently inspected host (one in flight at a time)
             if let Some(fip) = focused_host {
                 if let Some(ticket) = live.try_dispatch(fip, now, TURBO_INTERVAL) {
-                    probe_queue.push_front(ProbeJob {
-                        generation: current_gen,
-                        ip: fip,
-                        kind: JobKind::FocusedTurbo,
-                        sweep_id: 0,
-                        ticket,
-                    });
+                    probe_queue.push(
+                        Lane::Urgent,
+                        ProbeJob {
+                            generation: current_gen,
+                            ip: fip,
+                            kind: JobKind::FocusedTurbo,
+                            sweep_id: 0,
+                            ticket,
+                        },
+                    );
                 }
             }
 
@@ -926,18 +1054,20 @@ fn run_coordinator(
             if now.duration_since(last_live_tick) >= live.base() {
                 last_live_tick = now;
                 let candidates: Vec<(IpAddr, HostStatus, u32)> = if let Ok(snap) = snapshot.read() {
-                    snap.hosts
-                        .values()
+                    snap.host_order
+                        .iter()
+                        .filter_map(|ip| snap.hosts.get(ip))
                         .filter(|h| (h.ever_seen || h.is_explicit_endpoint) && Some(h.ip) != focused_host)
                         .map(|h| (h.ip, h.status, h.consecutive_losses))
                         .collect()
                 } else {
                     Vec::new()
                 };
+                let mut jobs = Vec::new();
                 for (ip, status, losses) in candidates {
                     let interval = live.interval_for(status, losses);
                     if let Some(ticket) = live.try_dispatch(ip, now, interval) {
-                        probe_queue.push_front(ProbeJob {
+                        jobs.push(ProbeJob {
                             generation: current_gen,
                             ip,
                             kind: JobKind::LivePulse,
@@ -946,11 +1076,12 @@ fn run_coordinator(
                         });
                     }
                 }
+                probe_queue.push_all(Lane::Live, jobs);
             }
 
             // Tier 2: Gentle periodic CIDR background sweep to catch newly connected hosts
-            if background_sweep_secs > 0
-                && sweep.due_for_background(now, Duration::from_secs(background_sweep_secs))
+            if settings.background_sweep_secs > 0
+                && sweep.due_for_background(now, Duration::from_secs(settings.background_sweep_secs))
             {
                 start_sweep(&snapshot, &probe_queue, &mut sweep, &mut live, current_gen, now);
             }
@@ -964,6 +1095,32 @@ fn run_coordinator(
     for h in worker_handles {
         let _ = h.join();
     }
+}
+
+/// Recomputes the snapshot's status counters and median RTT.
+fn recompute_aggregates(snap: &mut EngineSnapshot) {
+    let mut alive_c = 0usize;
+    let mut deg_c = 0usize;
+    let mut down_c = 0usize;
+    let mut rtts = Vec::new();
+    for h in snap.hosts.values() {
+        match h.status {
+            HostStatus::Alive => alive_c += 1,
+            HostStatus::Degraded => deg_c += 1,
+            HostStatus::Down => down_c += 1,
+            HostStatus::Unknown => {}
+        }
+        if h.status.is_reachable() {
+            if let Some(r) = h.last_rtt_ms {
+                rtts.push(r);
+            }
+        }
+    }
+    rtts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    snap.alive_count = alive_c;
+    snap.degraded_count = deg_c;
+    snap.down_count = down_c;
+    snap.median_rtt_ms = if rtts.is_empty() { None } else { Some(rtts[rtts.len() / 2]) };
 }
 
 #[cfg(test)]
@@ -1017,8 +1174,9 @@ mod tests {
         RwLock::new(snap)
     }
 
-    fn drain(queue: &WorkQueue<ProbeJob>) -> Vec<ProbeJob> {
-        queue.queue.lock().unwrap().drain(..).collect()
+    /// Takes every queued job, in the order workers would get them.
+    fn drain(queue: &ProbeQueue) -> Vec<ProbeJob> {
+        queue.update(|q| std::iter::from_fn(|| q.next()).collect()).unwrap()
     }
 
     #[test]
@@ -1096,7 +1254,7 @@ mod tests {
     fn retrigger_mid_sweep_ignores_old_outcomes() {
         let (a, b) = (ip(1), ip(2));
         let snapshot = snapshot_with(vec![seen_host(a), seen_host(b)]);
-        let queue = WorkQueue::<ProbeJob>::new();
+        let queue = ProbeQueue::new();
         let mut sweep = SweepTracker::new();
         let mut live = LiveScheduler::new(Duration::from_millis(1000));
         let now = Instant::now();
@@ -1107,7 +1265,7 @@ mod tests {
         let running = queue.pop().unwrap();
         assert_eq!(running.kind, JobKind::SweepIcmpBlitz);
         let ticket = live.try_dispatch(a, now, Duration::ZERO).unwrap();
-        queue.push_front(ProbeJob { generation: 1, ip: a, kind: JobKind::LivePulse, sweep_id: 0, ticket });
+        queue.push(Lane::Live, ProbeJob { generation: 1, ip: a, kind: JobKind::LivePulse, sweep_id: 0, ticket });
 
         // Re-trigger while the first sweep is running
         start_sweep(&snapshot, &queue, &mut sweep, &mut live, 1, now);
@@ -1149,7 +1307,7 @@ mod tests {
     fn explicit_endpoint_respects_in_flight_guard_on_sweep() {
         let e = ip(9);
         let snapshot = snapshot_with(vec![host(e, true)]);
-        let queue = WorkQueue::<ProbeJob>::new();
+        let queue = ProbeQueue::new();
         let mut sweep = SweepTracker::new();
         let mut live = LiveScheduler::new(Duration::from_millis(1000));
         let now = Instant::now();
@@ -1316,13 +1474,170 @@ mod tests {
         assert_eq!(effective_live_interval_ms(1000), 1000);
     }
 
+    fn job(kind: JobKind, last: u8) -> ProbeJob {
+        ProbeJob { generation: 1, ip: ip(last), kind, sweep_id: 0, ticket: 0 }
+    }
+
     #[test]
-    fn work_queue_retain_keeps_matching_items() {
-        let q = WorkQueue::<u32>::new();
-        for i in 0..6 {
-            q.push(i);
+    fn lanes_serve_urgent_first_then_alternate_live_and_sweep() {
+        let q = ProbeQueue::new();
+        q.push_all(Lane::Sweep, (1..=4).map(|i| job(JobKind::SweepIcmpBlitz, i)));
+        q.push_all(Lane::Live, (11..=12).map(|i| job(JobKind::LivePulse, i)));
+        q.push(Lane::Urgent, job(JobKind::FocusedTurbo, 99));
+        let order: Vec<u8> = drain(&q)
+            .iter()
+            .map(|j| match j.ip {
+                IpAddr::V4(v4) => v4.octets()[3],
+                IpAddr::V6(_) => 0,
+            })
+            .collect();
+        // Urgent first; live and sweep interleave while both have work; then the rest.
+        assert_eq!(order, vec![99, 11, 1, 12, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_deep_live_backlog_cannot_starve_a_sweep() {
+        let q = ProbeQueue::new();
+        q.push_all(Lane::Live, (0..200).map(|i| job(JobKind::LivePulse, i as u8)));
+        q.push_all(Lane::Sweep, (0..10).map(|i| job(JobKind::SweepIcmpBlitz, i as u8)));
+        let first_20 = drain(&q).into_iter().take(20).filter(|j| j.kind.is_sweep()).count();
+        assert_eq!(first_20, 10, "every sweep job is served within the first 20 pops");
+    }
+
+    #[test]
+    fn retrigger_only_drops_queued_sweep_jobs() {
+        let snapshot = snapshot_with(vec![seen_host(ip(1)), seen_host(ip(2))]);
+        let q = ProbeQueue::new();
+        let mut sweep = SweepTracker::new();
+        let mut live = LiveScheduler::new(Duration::from_millis(1000));
+        let now = Instant::now();
+        start_sweep(&snapshot, &q, &mut sweep, &mut live, 1, now);
+        q.push(Lane::Live, job(JobKind::LivePulse, 7));
+        q.push(Lane::Urgent, job(JobKind::FocusedTurbo, 8));
+        start_sweep(&snapshot, &q, &mut sweep, &mut live, 1, now);
+        let jobs = drain(&q);
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs.iter().filter(|j| j.kind.is_sweep()).count(), 2);
+        assert!(jobs.iter().filter(|j| j.kind.is_sweep()).all(|j| j.sweep_id == sweep.id()));
+    }
+
+    #[test]
+    fn arp_refresh_fills_missing_mac_and_vendor_on_seen_hosts() {
+        let (seen, unseen) = (ip(20), ip(21));
+        let mut hosts = HashMap::new();
+        let mut h = seen_host(seen);
+        h.enriching = false;
+        h.enriched = true;
+        hosts.insert(seen, h);
+        hosts.insert(unseen, host(unseen, false));
+
+        let mut arp = HashMap::new();
+        // A Synology prefix: vendor is filled in and the device is re-classified.
+        arp.insert(Ipv4Addr::new(10, 0, 0, 20), "00:11:32:AA:BB:CC".to_string());
+        arp.insert(Ipv4Addr::new(10, 0, 0, 21), "00:11:32:AA:BB:CD".to_string());
+        apply_arp(&arp, &mut hosts);
+
+        let h = &hosts[&seen];
+        assert_eq!(h.mac.as_deref(), Some("00:11:32:AA:BB:CC"));
+        assert_eq!(h.vendor.as_deref(), Some("Synology"));
+        assert_eq!(h.device_kind, crate::model::DeviceKind::Nas);
+        assert!(h.enriched, "first MAC sighting needs no re-enrichment");
+        assert_eq!(hosts[&unseen].mac, None, "undiscovered addresses are left alone");
+    }
+
+    #[test]
+    fn changed_mac_marks_host_for_re_enrichment() {
+        let a = ip(22);
+        let mut hosts = HashMap::new();
+        let mut h = seen_host(a);
+        h.enriching = false;
+        h.enriched = true;
+        h.mac = Some("00:11:32:AA:BB:CC".into());
+        hosts.insert(a, h);
+        let mut arp = HashMap::new();
+        arp.insert(Ipv4Addr::new(10, 0, 0, 22), "00:0C:29:00:00:01".to_string());
+        apply_arp(&arp, &mut hosts);
+        assert_eq!(hosts[&a].vendor.as_deref(), Some("VMware"));
+        assert!(!hosts[&a].enriched);
+
+        // The next reply schedules enrichment.
+        let mut sweep = SweepTracker::new();
+        let mut live = LiveScheduler::new(Duration::from_millis(1000));
+        let job = apply_outcome(&outcome(JobKind::LivePulse, a, 0, 0, Some(1.0)), &mut sweep, &mut live, &mut hosts);
+        assert!(job.is_some());
+    }
+
+    #[test]
+    fn enriched_hosts_are_re_enriched_on_recovery_and_when_stale() {
+        let a = ip(23);
+        let mut hosts = HashMap::new();
+        let mut h = seen_host(a);
+        h.enriching = false;
+        h.enriched = true;
+        h.enriched_at = Some(Instant::now());
+        hosts.insert(a, h);
+        let mut sweep = SweepTracker::new();
+        let mut live = LiveScheduler::new(Duration::from_millis(1000));
+        let mut apply = |rtt: Option<f32>, when: Instant, hosts: &mut HashMap<IpAddr, HostTelemetry>| {
+            let mut o = outcome(JobKind::LivePulse, a, 0, 0, rtt);
+            o.when = when;
+            apply_outcome(&o, &mut sweep, &mut live, hosts)
+        };
+        let now = Instant::now();
+
+        // Fresh and steady: nothing to do.
+        assert!(apply(Some(1.0), now, &mut hosts).is_none());
+
+        // Goes Down, then comes back: re-enrich once.
+        for _ in 0..3 {
+            assert!(apply(None, now, &mut hosts).is_none());
         }
-        q.retain(|v| v % 2 == 0);
-        assert_eq!(q.queue.lock().unwrap().iter().copied().collect::<Vec<_>>(), vec![0, 2, 4]);
+        assert_eq!(hosts[&a].status, HostStatus::Down);
+        assert!(apply(Some(1.0), now, &mut hosts).is_some());
+        assert!(apply(Some(1.0), now, &mut hosts).is_none(), "already enriching");
+
+        // Result arrives; much later the data is stale and is refreshed again.
+        apply_enrichment(
+            enrich::EnrichmentResult {
+                ip: a,
+                hostname: None,
+                mac: None,
+                vendor: None,
+                open_ports: vec![22],
+            },
+            &mut hosts,
+            now,
+        );
+        assert!(!hosts[&a].enriching);
+        assert!(apply(Some(1.0), now + RE_ENRICH_AFTER - Duration::from_secs(1), &mut hosts).is_none());
+        assert!(apply(Some(1.0), now + RE_ENRICH_AFTER, &mut hosts).is_some());
+    }
+
+    #[test]
+    fn enrichment_keeps_known_name_and_mac_when_lookups_come_back_empty() {
+        let a = ip(24);
+        let mut hosts = HashMap::new();
+        let mut h = seen_host(a);
+        h.hostname = Some("nas-01".into());
+        h.mac = Some("00:11:32:AA:BB:CC".into());
+        h.vendor = Some("Synology".into());
+        hosts.insert(a, h);
+        let now = Instant::now();
+        apply_enrichment(
+            enrich::EnrichmentResult {
+                ip: a,
+                hostname: None,
+                mac: None,
+                vendor: None,
+                open_ports: vec![],
+            },
+            &mut hosts,
+            now,
+        );
+        let h = &hosts[&a];
+        assert_eq!(h.hostname.as_deref(), Some("nas-01"));
+        assert_eq!(h.vendor.as_deref(), Some("Synology"));
+        assert_eq!(h.device_kind, crate::model::DeviceKind::Nas);
+        assert_eq!(h.enriched_at, Some(now));
     }
 }

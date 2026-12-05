@@ -8,7 +8,7 @@ pub mod wafer;
 
 use crate::cidr::compile_profile;
 use crate::config::{save_config, ConfigStorage, LoadedConfig};
-use crate::engine::{EngineCommand, EngineHandle};
+use crate::engine::{EngineCommand, EngineHandle, EngineSettings};
 use crate::export::{build_csv_export, build_json_export, write_export_file};
 use crate::filter::HostFilter;
 use crate::model::{AppConfig, CompiledProfile, LensMode, Profile, ThemeMode};
@@ -237,12 +237,7 @@ impl SlingApp {
         let compiled = compile_profile(&active_profile, false);
         let needs_dns = compiled.needs_dns;
         let unresolved = summarize_unresolved(&compiled.unresolved_specs);
-        let engine = EngineHandle::spawn(
-            compiled,
-            cfg.live_interval_ms,
-            cfg.background_sweep_secs,
-            cfg.service_scan,
-        );
+        let engine = EngineHandle::spawn(compiled, EngineSettings::from_config(&cfg));
 
         let palette = Palette::for_mode(cfg.theme);
         apply_egui_theme(&cc.egui_ctx, &palette);
@@ -407,11 +402,7 @@ impl SlingApp {
     }
 
     fn export_dir(&self) -> std::path::PathBuf {
-        self.storage
-            .path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
+        crate::config::export_dir(&self.storage)
     }
 }
 

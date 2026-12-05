@@ -26,10 +26,10 @@ jobs:
           cargo --version
 
       - name: Run unit tests
-        run: cargo test --locked || cargo test
+        run: cargo test --locked
 
       - name: Build stripped release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Verify portability & self-test
         shell: bash
@@ -65,11 +65,11 @@ jobs:
 
       - name: Run unit tests
         shell: pwsh
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build stripped release binary
         shell: pwsh
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Verify self-test
         shell: pwsh
