@@ -117,6 +117,7 @@ pub fn build_starter_config() -> AppConfig {
         annotations: HashMap::new(),
         service_scan: true,
         tcp_sweep_fallback: true,
+        updates: Default::default(),
     }
 }
 

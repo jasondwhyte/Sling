@@ -1,5 +1,6 @@
 use crate::model::{AppConfig, EngineSnapshot, LensMode, ThemeMode};
 use crate::ui::theme::{format_rtt, mono, paint_sling_mark, sans, with_alpha, Palette};
+use crate::ui::updates::UpdateBadge;
 use eframe::egui::{self, CornerRadius, Sense, Stroke, Vec2};
 
 pub enum HeaderAction {
@@ -11,6 +12,7 @@ pub enum HeaderAction {
     SetLens(LensMode),
     ToggleTheme,
     OpenSettings,
+    OpenUpdates,
     ExportJsonFile,
     ExportCsvFile,
     CopyJson,
@@ -25,6 +27,7 @@ pub fn render_top_header(
     filter_text: &mut String,
     focus_filter: &mut bool,
     match_count: Option<usize>,
+    update_badge: Option<&UpdateBadge>,
     pulse_phase: f32,
     p: &Palette,
 ) -> HeaderAction {
@@ -113,10 +116,25 @@ pub fn render_top_header(
                         .fill(p.bg_elevated)
                         .stroke(Stroke::new(1.0_f32, p.border)),
                     )
-                    .on_hover_text("Settings: probing and timing")
+                    .on_hover_text("Settings: probing, timing and updates")
                     .clicked()
                 {
                     action = HeaderAction::OpenSettings;
+                }
+                if let Some(badge) = update_badge {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(&badge.label).font(mono(10.5)).color(badge.color),
+                            )
+                            .fill(with_alpha(badge.color, if p.dark { 24 } else { 20 }))
+                            .stroke(Stroke::new(1.0_f32, with_alpha(badge.color, 95))),
+                        )
+                        .on_hover_text(&badge.hover)
+                        .clicked()
+                    {
+                        action = HeaderAction::OpenUpdates;
+                    }
                 }
 
                 // 3. Ctrl+K Smart Filter Bar: takes whatever the right-hand controls leave free

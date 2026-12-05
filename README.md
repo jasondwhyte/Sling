@@ -30,8 +30,18 @@
 | `S` | Trigger full CIDR discovery sweep |
 | `Space` | Pause / Resume live Smart Pulse |
 | `T` | Toggle Obsidian / Daylight theme |
-| `Ctrl+,` | Settings (service port checks, TCP sweep fallback, ping interval, background sweep) |
+| `Ctrl+,` | Settings (service port checks, TCP sweep fallback, ping interval, background sweep, updates) |
 | `Esc` | Close modal, clear filter, or close Host Inspector |
+
+## Automatic Updates
+
+Every merge to `main` is built by CI and published as a GitHub release tagged `build-<N>` (N is the commit count of `main`) with `sling-windows-x86_64.exe`, `sling-linux-x86_64` and `SHA256SUMS` attached.
+
+- Sling looks for a newer build at startup and every 6 hours (Settings → Updates, can be turned off) and shows an **Update** button in the header when one exists. Nothing installs until you click **Install**.
+- Installing downloads the new binary next to the running one, checks its size and the SHA-256 digest GitHub reports for it, swaps it in and restarts Sling with the same arguments. On Windows the old executable is parked as `sling.exe.old` and deleted on the next start. The folder Sling runs from must be writable.
+- While the repository is private, Sling needs a GitHub token to see releases: a fine-grained personal access token with read-only **Contents** access to `analogproblems/Sling`, pasted into Settings → Updates (saved in `sling.json`) or set as `SLING_GITHUB_TOKEN`.
+- `sling --check-update` runs the same check from the command line; add `--download` to also download and verify the newest build without installing it.
+- Builds made with a plain `cargo build` report themselves as a "dev build" and are offered the newest release.
 
 ## Build From Source
 

@@ -10,6 +10,7 @@ mod oui;
 #[rustfmt::skip]
 mod oui_data;
 mod ui;
+mod update;
 
 use crate::config::{load_or_create_config, resolve_config_storage};
 use crate::model::ThemeMode;
@@ -37,6 +38,8 @@ fn main() -> eframe::Result<()> {
     let mut cli_config_path: Option<PathBuf> = None;
     let mut cli_theme_override: Option<ThemeMode> = None;
     let mut run_self_test = false;
+    let mut run_update_check = false;
+    let mut update_check_download = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -45,7 +48,7 @@ fn main() -> eframe::Result<()> {
                 attach_parent_console_if_windows();
                 println!(
                     "sling {} ({}/{})",
-                    env!("CARGO_PKG_VERSION"),
+                    update::version_label(),
                     std::env::consts::OS,
                     std::env::consts::ARCH
                 );
@@ -60,6 +63,9 @@ fn main() -> eframe::Result<()> {
                        --config <PATH>        Use a specific portable JSON profile config\n  \
                        --theme <obsidian|daylight>\n  \
                        --self-test            Run headless probing & export verification\n  \
+                       --check-update         Look for a newer build on GitHub (token from\n                         \
+                                              SLING_GITHUB_TOKEN); add --download to also\n                         \
+                                              download and verify it without installing\n  \
                        -V, --version          Print version\n  \
                        -h, --help             Print help",
                     env!("CARGO_PKG_VERSION")
@@ -83,6 +89,12 @@ fn main() -> eframe::Result<()> {
             "--self-test" => {
                 run_self_test = true;
             }
+            "--check-update" => {
+                run_update_check = true;
+            }
+            "--download" => {
+                update_check_download = true;
+            }
             _ => {}
         }
     }
@@ -90,6 +102,10 @@ fn main() -> eframe::Result<()> {
     if run_self_test {
         attach_parent_console_if_windows();
         return run_headless_self_test();
+    }
+    if run_update_check {
+        attach_parent_console_if_windows();
+        return run_update_check_cli(update_check_download);
     }
 
     let storage = resolve_config_storage(cli_config_path.as_deref());
@@ -117,11 +133,18 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    // Delete what a previous self-update left beside the executable.
+    update::clean_up_after_update();
+
+    let result = eframe::run_native(
         "Sling",
         native_options,
         Box::new(move |cc| Ok(Box::new(SlingApp::new(cc, loaded, storage)))),
-    )
+    );
+    // After an update was installed the window closed itself (saving the config on the way
+    // out); start the new build now.
+    update::restart_if_requested();
+    result
 }
 
 fn run_headless_self_test() -> eframe::Result<()> {
@@ -142,6 +165,7 @@ fn run_headless_self_test() -> eframe::Result<()> {
     let report = serde_json::json!({
         "tool": "sling",
         "version": env!("CARGO_PKG_VERSION"),
+        "build": update::current_build(),
         "os": std::env::consts::OS,
         "icmp_mode": mode,
         "loopback_rtt_ms": rtt,
@@ -154,6 +178,44 @@ fn run_headless_self_test() -> eframe::Result<()> {
     println!("{}", report);
     if rtt.is_none() {
         eprintln!("Self-test failed: loopback probe returned None");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `--check-update [--download]`: report the newest published build as compact JSON, and with
+/// `--download` fetch and verify it without installing. Exits 1 when the check fails.
+fn run_update_check_cli(download: bool) -> eframe::Result<()> {
+    let token = model::UpdateSettings::default().token();
+    let current = update::current_build();
+    let mut report = serde_json::json!({
+        "tool": "sling",
+        "repo": update::REPO,
+        "current_build": current,
+        "asset": update::platform_asset_name(),
+        "token": token.is_some(),
+    });
+    let outcome = update::fetch_newest_release(token.as_deref()).and_then(|newest| {
+        let Some(r) = newest else {
+            report["newest_build"] = serde_json::Value::Null;
+            report["update_available"] = false.into();
+            return Ok(());
+        };
+        report["newest_build"] = r.build.into();
+        report["update_available"] = (r.build > current).into();
+        report["asset_size"] = r.asset_size.into();
+        report["sha256"] = r.sha256.map(|d| update::hex_digest(&d)).into();
+        if download {
+            update::verify_release_download(&r, token.as_deref())?;
+            report["download_verified"] = true.into();
+        }
+        Ok(())
+    });
+    if let Err(e) = &outcome {
+        report["error"] = e.clone().into();
+    }
+    println!("{}", report);
+    if outcome.is_err() {
         std::process::exit(1);
     }
     Ok(())
