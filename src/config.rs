@@ -381,14 +381,39 @@ pub fn save_config(storage: &ConfigStorage, cfg: &AppConfig) -> Result<(), Strin
     }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
+    // A config holding the update token is readable by its owner only.
+    let private = !cfg.updates.github_token.trim().is_empty();
     let tmp = storage.path.with_extension("json.tmp");
-    fs::write(&tmp, &json).map_err(|e| format!("Failed writing {}: {}", tmp.display(), e))?;
+    write_config_file(&tmp, json.as_bytes(), private)
+        .map_err(|e| format!("Failed writing {}: {}", tmp.display(), e))?;
     if fs::rename(&tmp, &storage.path).is_err() {
-        fs::write(&storage.path, &json)
+        write_config_file(&storage.path, json.as_bytes(), private)
             .map_err(|e| format!("Failed writing {}: {}", storage.path.display(), e))?;
         let _ = fs::remove_file(&tmp);
     }
     Ok(())
+}
+
+/// Write `data` to `path`. With `private`, on Unix the file is created with mode 0600, and
+/// an existing file is narrowed to 0600 before anything is written to it.
+fn write_config_file(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    file.write_all(data)
 }
 
 #[cfg(test)]
@@ -550,6 +575,28 @@ mod tests {
         assert_eq!(loaded.config.annotations.len(), 1);
         let nas: IpAddr = "192.168.1.20".parse().unwrap();
         assert_eq!(loaded.config.annotations[&nas].alias.as_deref(), Some("nas"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_with_update_token_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("token");
+        let storage = storage_in(&tmp.0);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mut cfg = build_starter_config();
+        save_config(&storage, &cfg).unwrap();
+        fs::set_permissions(&storage.path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        cfg.updates.github_token = "github_pat_secret".to_string();
+        save_config(&storage, &cfg).unwrap();
+        assert_eq!(mode(&storage.path), 0o600);
+
+        // The fallback path (rename failed) narrows an existing file before writing to it.
+        fs::set_permissions(&storage.path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_config_file(&storage.path, b"{}", true).unwrap();
+        assert_eq!(mode(&storage.path), 0o600);
+        assert_eq!(fs::read(&storage.path).unwrap(), b"{}");
     }
 
     #[test]

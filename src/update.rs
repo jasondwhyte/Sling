@@ -473,9 +473,14 @@ fn describe_swap_error(exe: &Path, err: io::Error) -> String {
     )
 }
 
+/// A download nothing has written to for this long was abandoned (a running download writes
+/// at least every 30 s or times out), so startup cleanup may delete it.
+const STALE_DOWNLOAD_AGE: Duration = Duration::from_secs(10 * 60);
+
 /// Remove what an earlier update left beside the executable: the parked old executable on
-/// Windows (deletable once that process has exited) and unfinished downloads. Runs in the
-/// background and retries for a few seconds while the previous process shuts down.
+/// Windows (deletable once that process has exited) and abandoned downloads. Downloads still
+/// being written, by another Sling window that is installing an update, are left alone. Runs
+/// in the background and retries for a few seconds while the previous process shuts down.
 pub fn clean_up_after_update() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -508,19 +513,47 @@ fn remove_leftovers(exe: &Path) -> usize {
         .filter_map(|e| e.ok())
         .filter(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
-            is_leftover(&n, &parked_prefix, &download_prefix)
+            match leftover_kind(&n, &parked_prefix, &download_prefix) {
+                Some(Leftover::Parked) => true,
+                Some(Leftover::Download) => e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= STALE_DOWNLOAD_AGE),
+                None => false,
+            }
         })
         .filter(|e| fs::remove_file(e.path()).is_err())
         .count()
 }
 
-fn is_leftover(file_name: &str, parked_prefix: &str, download_prefix: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Leftover {
+    /// `<exe>.old` or `<exe>.old-<n>`: a replaced executable parked by [`swap_in`].
+    Parked,
+    /// `.<exe>.update-<build>`: a download from [`download_path`].
+    Download,
+}
+
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Which kind of update leftover `file_name` is, matching only names the updater creates.
+fn leftover_kind(file_name: &str, parked_prefix: &str, download_prefix: &str) -> Option<Leftover> {
     let parked = file_name == parked_prefix
         || file_name
             .strip_prefix(parked_prefix)
             .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    parked || file_name.starts_with(download_prefix)
+            .is_some_and(is_number);
+    if parked {
+        Some(Leftover::Parked)
+    } else if file_name.strip_prefix(download_prefix).is_some_and(is_number) {
+        Some(Leftover::Download)
+    } else {
+        None
+    }
 }
 
 /// Executable to launch once the window has closed, set after a successful install.
@@ -654,13 +687,17 @@ mod tests {
     fn leftovers_are_recognised_by_name() {
         let parked = "sling.exe.old";
         let download = ".sling.exe.update-";
-        assert!(is_leftover("sling.exe.old", parked, download));
-        assert!(is_leftover("sling.exe.old-3", parked, download));
-        assert!(is_leftover(".sling.exe.update-57", parked, download));
-        assert!(!is_leftover("sling.exe", parked, download));
-        assert!(!is_leftover("sling.exe.older", parked, download));
-        assert!(!is_leftover("sling.exe.old-x", parked, download));
-        assert!(!is_leftover("sling.json", parked, download));
+        let kind = |n: &str| leftover_kind(n, parked, download);
+        assert_eq!(kind("sling.exe.old"), Some(Leftover::Parked));
+        assert_eq!(kind("sling.exe.old-3"), Some(Leftover::Parked));
+        assert_eq!(kind(".sling.exe.update-57"), Some(Leftover::Download));
+        assert_eq!(kind("sling.exe"), None);
+        assert_eq!(kind("sling.exe.older"), None);
+        assert_eq!(kind("sling.exe.old-x"), None);
+        assert_eq!(kind("sling.json"), None);
+        assert_eq!(kind(".sling.exe.update-notes"), None);
+        assert_eq!(kind(".sling.exe.update-"), None);
+        assert_eq!(kind(".sling.exe.update-57.bak"), None);
     }
 
     fn scratch_dir(tag: &str) -> PathBuf {
@@ -728,7 +765,20 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
-        fs::write(download_path(&exe, 101), b"partial").unwrap();
+        // An abandoned download is removed; one still being written (fresh) is not, nor is a
+        // file that only looks similar.
+        let abandoned = download_path(&exe, 101);
+        fs::write(&abandoned, b"partial").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&abandoned)
+            .unwrap()
+            .set_modified(SystemTime::now() - STALE_DOWNLOAD_AGE - Duration::from_secs(60))
+            .unwrap();
+        let active = download_path(&exe, 102);
+        fs::write(&active, b"downloading").unwrap();
+        let unrelated = dir.join(format!(".{}.update-notes", name));
+        fs::write(&unrelated, b"keep").unwrap();
         let mut left = remove_leftovers(&exe);
         for _ in 0..20 {
             if left == 0 {
@@ -738,12 +788,19 @@ mod tests {
             left = remove_leftovers(&exe);
         }
         assert_eq!(left, 0);
-        let remaining: Vec<String> = fs::read_dir(&dir)
+        let mut remaining: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(remaining, vec![name.to_string()]);
+        remaining.sort();
+        let mut expected = vec![
+            name.to_string(),
+            format!(".{}.update-102", name),
+            format!(".{}.update-notes", name),
+        ];
+        expected.sort();
+        assert_eq!(remaining, expected);
         let _ = fs::remove_dir_all(&dir);
     }
 }
