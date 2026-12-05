@@ -265,10 +265,20 @@ fn exe_file_name(exe: &Path) -> String {
         .unwrap_or_else(|| "sling".to_string())
 }
 
-/// Where the download is written: hidden, next to the executable, so the final swap is a
-/// rename within one folder.
+/// Where a download is staged: hidden, next to the executable, so the final swap is a rename
+/// within one folder. Every call gives a new name (build, process id, sequence number), so two
+/// installs, even from two Sling windows, never share a file.
 fn download_path(exe: &Path, build: u64) -> PathBuf {
-    exe.with_file_name(format!(".{}.update-{}", exe_file_name(exe), build))
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    exe.with_file_name(format!(
+        ".{}.update-{}-{}-{}",
+        exe_file_name(exe),
+        build,
+        std::process::id(),
+        seq
+    ))
 }
 
 /// Where Windows parks the replaced executable until it can be deleted.
@@ -337,7 +347,8 @@ fn download_verified(
     dest: &Path,
     progress: &dyn Fn(u64, u64),
 ) -> Result<(), String> {
-    let mut file = fs::File::create(dest).map_err(|e| {
+    // `create_new`: never truncate a file someone else is using.
+    let mut file = fs::File::options().write(true).create_new(true).open(dest).map_err(|e| {
         format!(
             "Cannot write to {}: {}. Move Sling to a folder you can write to.",
             dest.parent().unwrap_or(dest).display(),
@@ -532,7 +543,7 @@ fn remove_leftovers(exe: &Path) -> usize {
 enum Leftover {
     /// `<exe>.old` or `<exe>.old-<n>`: a replaced executable parked by [`swap_in`].
     Parked,
-    /// `.<exe>.update-<build>`: a download from [`download_path`].
+    /// `.<exe>.update-<build>-<pid>-<seq>`: a download from [`download_path`].
     Download,
 }
 
@@ -549,7 +560,10 @@ fn leftover_kind(file_name: &str, parked_prefix: &str, download_prefix: &str) ->
             .is_some_and(is_number);
     if parked {
         Some(Leftover::Parked)
-    } else if file_name.strip_prefix(download_prefix).is_some_and(is_number) {
+    } else if file_name
+        .strip_prefix(download_prefix)
+        .is_some_and(|rest| rest.split('-').count() == 3 && rest.split('-').all(is_number))
+    {
         Some(Leftover::Download)
     } else {
         None
@@ -684,20 +698,36 @@ mod tests {
     }
 
     #[test]
+    fn each_install_gets_its_own_staging_file() {
+        let exe = std::env::temp_dir().join("sling");
+        let a = download_path(&exe, 57);
+        let b = download_path(&exe, 57);
+        assert_ne!(a, b);
+        let parked = "sling.old";
+        let download = ".sling.update-";
+        for p in [&a, &b] {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(leftover_kind(&n, parked, download), Some(Leftover::Download), "{}", n);
+        }
+    }
+
+    #[test]
     fn leftovers_are_recognised_by_name() {
         let parked = "sling.exe.old";
         let download = ".sling.exe.update-";
         let kind = |n: &str| leftover_kind(n, parked, download);
         assert_eq!(kind("sling.exe.old"), Some(Leftover::Parked));
         assert_eq!(kind("sling.exe.old-3"), Some(Leftover::Parked));
-        assert_eq!(kind(".sling.exe.update-57"), Some(Leftover::Download));
+        assert_eq!(kind(".sling.exe.update-57-4242-0"), Some(Leftover::Download));
+        assert_eq!(kind(".sling.exe.update-57"), None);
+        assert_eq!(kind(".sling.exe.update-57-4242-"), None);
         assert_eq!(kind("sling.exe"), None);
         assert_eq!(kind("sling.exe.older"), None);
         assert_eq!(kind("sling.exe.old-x"), None);
         assert_eq!(kind("sling.json"), None);
         assert_eq!(kind(".sling.exe.update-notes"), None);
         assert_eq!(kind(".sling.exe.update-"), None);
-        assert_eq!(kind(".sling.exe.update-57.bak"), None);
+        assert_eq!(kind(".sling.exe.update-57-4242-0.bak"), None);
     }
 
     fn scratch_dir(tag: &str) -> PathBuf {
@@ -777,7 +807,7 @@ mod tests {
             .unwrap();
         let active = download_path(&exe, 102);
         fs::write(&active, b"downloading").unwrap();
-        let unrelated = dir.join(format!(".{}.update-notes", name));
+        let unrelated = dir.join(format!(".{}.update-notes-1-2", name));
         fs::write(&unrelated, b"keep").unwrap();
         let mut left = remove_leftovers(&exe);
         for _ in 0..20 {
@@ -794,11 +824,8 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         remaining.sort();
-        let mut expected = vec![
-            name.to_string(),
-            format!(".{}.update-102", name),
-            format!(".{}.update-notes", name),
-        ];
+        let file_name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let mut expected = vec![name.to_string(), file_name(&active), file_name(&unrelated)];
         expected.sort();
         assert_eq!(remaining, expected);
         let _ = fs::remove_dir_all(&dir);
