@@ -82,8 +82,10 @@ impl HostFilter {
             let ok = match tok {
                 FilterToken::Loss => host.recent_loss_pct() > 0.0 || host.consecutive_losses > 0,
                 FilterToken::Alive => host.status.is_reachable(),
-                FilterToken::Down => host.status == HostStatus::Down,
-                FilterToken::Idle => host.status == HostStatus::Unknown,
+                // "down" is a host that answered before and is offline now; "idle" is one that
+                // never answered, including a configured endpoint already marked Down.
+                FilterToken::Down => host.status == HostStatus::Down && host.ever_seen,
+                FilterToken::Idle => !host.ever_seen && !host.status.is_reachable(),
                 FilterToken::Degraded => host.status == HostStatus::Degraded,
                 FilterToken::Pinned => ann.map(|a| a.pinned).unwrap_or(false),
                 FilterToken::RttLt(v) => host.last_rtt_ms.map(|r| r < *v).unwrap_or(false),
@@ -201,12 +203,19 @@ mod tests {
             went_down.record_probe(None, ProbeMethod::Icmp, now);
         }
 
+        // A configured endpoint is marked Down after its first miss, but it never answered.
+        let mut silent_endpoint = HostTelemetry::from_entry(&entry(32, true));
+        silent_endpoint.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(silent_endpoint.status, HostStatus::Down);
+
         let down = HostFilter::parse("down");
         assert!(down.matches(&went_down, None));
         assert!(!down.matches(&never_seen, None), "an empty address is not 'down'");
+        assert!(!down.matches(&silent_endpoint, None), "it never went offline");
 
         let idle = HostFilter::parse("idle");
         assert!(idle.matches(&never_seen, None));
+        assert!(idle.matches(&silent_endpoint, None));
         assert!(!idle.matches(&went_down, None));
     }
 }

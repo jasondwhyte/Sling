@@ -636,8 +636,10 @@ fn apply_enrichment(res: enrich::EnrichmentResult, hosts: &mut HashMap<IpAddr, H
         return;
     };
     // Keep a previously discovered name when this round's lookups came back empty (mDNS and
-    // NetBIOS are best-effort and often miss a reply).
-    if res.hostname.is_some() {
+    // NetBIOS are best-effort and often miss a reply), unless the address now belongs to a
+    // different device: the old name is not this device's.
+    let device_changed = matches!((&host.mac, &res.mac), (Some(old), Some(new)) if old != new);
+    if res.hostname.is_some() || device_changed {
         host.hostname = res.hostname;
     }
     if res.mac.is_some() {
@@ -673,8 +675,12 @@ fn apply_arp(arp: &HashMap<Ipv4Addr, String>, hosts: &mut HashMap<IpAddr, HostTe
         host.mac = Some(mac.clone());
         host.vendor = lookup_vendor(mac).map(str::to_string);
         if replaced {
-            // Different device: its name and services are unknown until re-enriched.
+            // Different device: the old device's name and services no longer apply, and this
+            // one's are unknown until it is re-enriched.
+            host.hostname = None;
+            host.open_ports.clear();
             host.enriched = false;
+            host.refresh_device_kind();
         } else if host.enriched {
             host.refresh_device_kind();
         }
@@ -1553,12 +1559,21 @@ mod tests {
         h.enriching = false;
         h.enriched = true;
         h.mac = Some("00:11:32:AA:BB:CC".into());
+        h.vendor = Some("Synology".into());
+        h.hostname = Some("nas-01".into());
+        h.open_ports = vec![445, 5000];
+        h.refresh_device_kind();
+        assert_eq!(h.device_kind, crate::model::DeviceKind::Nas);
         hosts.insert(a, h);
         let mut arp = HashMap::new();
         arp.insert(Ipv4Addr::new(10, 0, 0, 22), "00:0C:29:00:00:01".to_string());
         apply_arp(&arp, &mut hosts);
-        assert_eq!(hosts[&a].vendor.as_deref(), Some("VMware"));
-        assert!(!hosts[&a].enriched);
+        let h = &hosts[&a];
+        assert_eq!(h.vendor.as_deref(), Some("VMware"));
+        assert!(!h.enriched);
+        assert_eq!(h.hostname, None, "the old device's name is dropped");
+        assert!(h.open_ports.is_empty());
+        assert_ne!(h.device_kind, crate::model::DeviceKind::Nas);
 
         // The next reply schedules enrichment.
         let mut sweep = SweepTracker::new();
@@ -1639,6 +1654,32 @@ mod tests {
         assert_eq!(h.vendor.as_deref(), Some("Synology"));
         assert_eq!(h.device_kind, crate::model::DeviceKind::Nas);
         assert_eq!(h.enriched_at, Some(now));
+    }
+
+    #[test]
+    fn enrichment_drops_old_name_when_the_mac_changed() {
+        let a = ip(25);
+        let mut hosts = HashMap::new();
+        let mut h = seen_host(a);
+        h.hostname = Some("nas-01".into());
+        h.mac = Some("00:11:32:AA:BB:CC".into());
+        h.vendor = Some("Synology".into());
+        hosts.insert(a, h);
+        apply_enrichment(
+            enrich::EnrichmentResult {
+                ip: a,
+                hostname: None,
+                mac: Some("00:0C:29:00:00:01".into()),
+                vendor: Some("VMware".into()),
+                open_ports: vec![],
+            },
+            &mut hosts,
+            Instant::now(),
+        );
+        let h = &hosts[&a];
+        assert_eq!(h.hostname, None);
+        assert_eq!(h.vendor.as_deref(), Some("VMware"));
+        assert_ne!(h.device_kind, crate::model::DeviceKind::Nas);
     }
 
     /// End-to-end check of the real engine against loopback: hosts come up, settings reach the
