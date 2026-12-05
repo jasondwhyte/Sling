@@ -7,6 +7,15 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  # Builds of main are stamped with a build number (the commit count of main) and published
+  # as GitHub releases tagged build-<N>; Sling updates itself from those. Pull requests run a
+  # dry run of the publish step instead.
+  RELEASE_BUILD: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
 jobs:
   build-linux:
     name: Linux x86_64 (Debian/Arch Wayland)
@@ -14,8 +23,14 @@ jobs:
     runs-on:
       group: linux-pool
       labels: [self-hosted, Linux, X64]
+    outputs:
+      build: ${{ steps.stamp.outputs.build }}
+      version: ${{ steps.stamp.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history: the build number is the commit count.
+          fetch-depth: 0
 
       - name: Ensure Rust toolchain
         shell: bash
@@ -31,6 +46,19 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked
 
+      - name: Stamp build number
+        id: stamp
+        shell: bash
+        run: |
+          n=$(git rev-list --count HEAD)
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "build=$n" >> "$GITHUB_OUTPUT"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "$RELEASE_BUILD" = true ]; then
+            echo "SLING_BUILD=$n" >> "$GITHUB_ENV"
+          fi
+          echo "Sling $v, build $n (release build: $RELEASE_BUILD)"
+
       - name: Build stripped release binary
         run: cargo build --release --locked
 
@@ -40,6 +68,9 @@ jobs:
           ls -lh target/release/sling
           ldd target/release/sling
           ./target/release/sling --version
+          if [ -n "${SLING_BUILD:-}" ]; then
+            ./target/release/sling --version | grep -F "build ${SLING_BUILD} ("
+          fi
           ./target/release/sling --self-test
 
       - name: Upload Linux binary
@@ -54,8 +85,13 @@ jobs:
     runs-on:
       group: windows-pool
       labels: [self-hosted, Windows, X64]
+    outputs:
+      build: ${{ steps.stamp.outputs.build }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history: the build number is the commit count.
+          fetch-depth: 0
 
       - name: Ensure Rust toolchain
         shell: pwsh
@@ -72,6 +108,17 @@ jobs:
       - name: Run unit tests
         shell: pwsh
         run: cargo test --locked
+
+      - name: Stamp build number
+        id: stamp
+        shell: pwsh
+        run: |
+          $n = "$(git rev-list --count HEAD)".Trim()
+          "build=$n" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if ($env:RELEASE_BUILD -eq 'true') {
+            "SLING_BUILD=$n" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          Write-Host "Build $n (release build: $env:RELEASE_BUILD)"
 
       - name: Build stripped release binary
         shell: pwsh
@@ -104,7 +151,8 @@ jobs:
             }
           }
 
-          Invoke-Sling '--version' 'sling '
+          $versionExpect = if ($env:SLING_BUILD) { "build $($env:SLING_BUILD) (" } else { 'sling ' }
+          Invoke-Sling '--version' $versionExpect
           Invoke-Sling '--self-test' '"tool":"sling"'
 
       - name: Upload Windows binary
@@ -112,3 +160,183 @@ jobs:
         with:
           name: sling-windows-x86_64
           path: target/release/sling.exe
+
+  release:
+    name: Publish update release
+    needs: [build-linux, build-windows]
+    # Pull requests from forks get no write token; skip the dry run for them.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on:
+      group: linux-pool
+      labels: [self-hosted, Linux, X64]
+    permissions:
+      contents: write
+    concurrency:
+      # Real releases go out one at a time, in order; dry runs never wait on them.
+      group: ${{ github.event_name == 'pull_request' && format('sling-release-dry-run-{0}', github.run_id) || 'sling-release' }}
+      cancel-in-progress: false
+    steps:
+      - name: Check both builds have the same build number
+        shell: bash
+        env:
+          LINUX_BUILD: ${{ needs.build-linux.outputs.build }}
+          WINDOWS_BUILD: ${{ needs.build-windows.outputs.build }}
+        run: |
+          if [ -z "$LINUX_BUILD" ] || [ "$LINUX_BUILD" != "$WINDOWS_BUILD" ]; then
+            echo "::error::Linux build '$LINUX_BUILD' and Windows build '$WINDOWS_BUILD' differ"
+            exit 1
+          fi
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Publish release (dry run on pull requests)
+        uses: actions/github-script@v7
+        env:
+          SLING_BUILD: ${{ needs.build-linux.outputs.build }}
+          SLING_VERSION: ${{ needs.build-linux.outputs.version }}
+        with:
+          script: |
+            const fs = require('fs');
+            const crypto = require('crypto');
+            const { owner, repo } = context.repo;
+            const build = process.env.SLING_BUILD;
+            const version = process.env.SLING_VERSION;
+            const dryRun = process.env.RELEASE_BUILD !== 'true';
+            if (!/^[1-9][0-9]*$/.test(build)) throw new Error(`Bad build number '${build}'`);
+            // Dry runs use a tag nothing else uses and are deleted again; drafts create no tag.
+            const tag = dryRun ? `dry-run-${context.runId}` : `build-${build}`;
+
+            // Asset names are what Sling looks for (src/update.rs, platform_asset_name).
+            const files = [
+              { name: 'sling-linux-x86_64', path: 'dist/sling-linux-x86_64/sling' },
+              { name: 'sling-windows-x86_64.exe', path: 'dist/sling-windows-x86_64/sling.exe' },
+            ].map(f => {
+              const data = fs.readFileSync(f.path);
+              return { ...f, data, sha256: crypto.createHash('sha256').update(data).digest('hex') };
+            });
+            const sums = Buffer.from(files.map(f => `${f.sha256}  ${f.name}\n`).join(''));
+
+            const all = await github.rest.repos.listReleases({ owner, repo, per_page: 50 });
+            if (!dryRun && all.data.some(r => !r.draft && r.tag_name === tag)) {
+              core.info(`Release ${tag} already exists; nothing to do.`);
+              return;
+            }
+
+            // Notes: the commits since the previous build release.
+            const buildNo = r => Number((/^build-([0-9]+)$/.exec(r.tag_name) || [])[1] || 0);
+            const prev = all.data
+              .filter(r => !r.draft && buildNo(r) > 0 && buildNo(r) < Number(build))
+              .sort((a, b) => buildNo(b) - buildNo(a))[0];
+            let notes = '';
+            if (prev) {
+              try {
+                const cmp = await github.rest.repos.compareCommits({ owner, repo, base: prev.tag_name, head: context.sha });
+                const lines = cmp.data.commits
+                  .filter(c => c.parents.length < 2)
+                  .map(c => `- ${c.commit.message.split('\n')[0]}`)
+                  .reverse();
+                if (lines.length) notes = `Changes since ${prev.tag_name}:\n\n${lines.join('\n')}`;
+              } catch (e) {
+                core.warning(`Could not list commits since ${prev.tag_name}: ${e.message}`);
+              }
+            }
+            if (!notes) notes = prev ? `Rebuilt since ${prev.tag_name}.` : 'First update build.';
+            notes += `\n\nCommit ${context.sha}`;
+
+            // Drafts left by an earlier failed attempt at this tag.
+            for (const r of all.data.filter(r => r.draft && r.tag_name === tag)) {
+              await github.rest.repos.deleteRelease({ owner, repo, release_id: r.id });
+            }
+
+            // Upload to a draft first so Sling never sees a release with missing binaries.
+            const rel = await github.rest.repos.createRelease({
+              owner, repo, tag_name: tag, target_commitish: context.sha,
+              name: `Sling ${version} (build ${build})`, body: notes, draft: true,
+            });
+            try {
+              for (const f of [...files, { name: 'SHA256SUMS', data: sums }]) {
+                await github.rest.repos.uploadReleaseAsset({
+                  owner, repo, release_id: rel.data.id, name: f.name, data: f.data,
+                  headers: { 'content-type': 'application/octet-stream', 'content-length': f.data.length },
+                });
+              }
+              // Sling refuses binaries without a SHA-256 digest from GitHub, so check that
+              // GitHub has one and that it matches what was built.
+              let missing = files;
+              for (let attempt = 0; attempt < 10 && missing.length; attempt++) {
+                if (attempt) await new Promise(res => setTimeout(res, 3000));
+                const assets = (await github.rest.repos.getRelease({ owner, repo, release_id: rel.data.id })).data.assets;
+                missing = files.filter(f => {
+                  const a = assets.find(x => x.name === f.name);
+                  if (a && a.digest && a.digest !== `sha256:${f.sha256}`) {
+                    throw new Error(`${f.name}: GitHub digest ${a.digest} differs from sha256:${f.sha256}`);
+                  }
+                  return !(a && a.digest);
+                });
+              }
+              if (missing.length) {
+                throw new Error(`GitHub reports no digest for ${missing.map(f => f.name).join(', ')}`);
+              }
+              if (dryRun) {
+                core.info(`Dry run OK: draft ${tag} took ${files.length} binaries with matching digests.`);
+              } else {
+                const pub = await github.rest.repos.updateRelease({
+                  owner, repo, release_id: rel.data.id, draft: false, make_latest: 'true',
+                });
+                core.info(`Published ${pub.data.html_url}`);
+              }
+            } finally {
+              if (dryRun) await github.rest.repos.deleteRelease({ owner, repo, release_id: rel.data.id });
+            }
+
+      - name: Check Sling finds and verifies the release (Linux)
+        if: env.RELEASE_BUILD == 'true'
+        shell: bash
+        env:
+          SLING_GITHUB_TOKEN: ${{ github.token }}
+          EXPECT_BUILD: ${{ needs.build-linux.outputs.build }}
+        run: |
+          chmod +x dist/sling-linux-x86_64/sling
+          out=$(dist/sling-linux-x86_64/sling --check-update --download)
+          echo "$out"
+          echo "$out" | grep -Eq "\"newest_build\":${EXPECT_BUILD}[,}]"
+          echo "$out" | grep -q '"download_verified":true'
+
+  verify-windows-update:
+    name: Windows update check
+    needs: [build-windows, release]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on:
+      group: windows-pool
+      labels: [self-hosted, Windows, X64]
+    steps:
+      - name: Download Windows binary
+        uses: actions/download-artifact@v4
+        with:
+          name: sling-windows-x86_64
+          path: dist
+
+      - name: Check Sling finds and verifies the release (Windows)
+        shell: pwsh
+        env:
+          SLING_GITHUB_TOKEN: ${{ github.token }}
+          EXPECT_BUILD: ${{ needs.build-windows.outputs.build }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'dist\sling.exe').Path
+          $out = Join-Path $env:RUNNER_TEMP 'sling-update-stdout.txt'
+          $err = Join-Path $env:RUNNER_TEMP 'sling-update-stderr.txt'
+          # GUI-subsystem binary: wait for it and capture its streams explicitly.
+          $p = Start-Process -FilePath $exe -ArgumentList '--check-update','--download' -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput $out -RedirectStandardError $err
+          $stdout = (Get-Content $out -Raw -ErrorAction SilentlyContinue)
+          $stderr = (Get-Content $err -Raw -ErrorAction SilentlyContinue)
+          Write-Host "--- sling --check-update --download (exit $($p.ExitCode)) ---"
+          if ($stdout) { Write-Host $stdout }
+          if ($stderr) { Write-Host "stderr: $stderr" }
+          if ($p.ExitCode -ne 0) { throw "update check exited with code $($p.ExitCode)" }
+          if ($stdout -notmatch ('"newest_build":' + $env:EXPECT_BUILD + '[,}]')) { throw "update check did not find build $env:EXPECT_BUILD" }
+          if ($stdout -notmatch '"download_verified":true') { throw "update download was not verified" }

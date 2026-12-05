@@ -119,6 +119,45 @@ pub struct AppConfig {
     /// not answer ICMP, to find hosts behind ICMP-blocking firewalls.
     #[serde(default = "default_true")]
     pub tcp_sweep_fallback: bool,
+    /// Self-update from GitHub Releases.
+    #[serde(default)]
+    pub updates: UpdateSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateSettings {
+    /// Look for a newer build at startup and every few hours.
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    /// GitHub token sent with update requests; needed while the repository is private.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub github_token: String,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            github_token: String::new(),
+        }
+    }
+}
+
+/// Environment variable that supplies the update token when the config has none.
+pub const UPDATE_TOKEN_ENV: &str = "SLING_GITHUB_TOKEN";
+
+impl UpdateSettings {
+    /// The token to send: the configured one, else `SLING_GITHUB_TOKEN`, else none.
+    pub fn token(&self) -> Option<String> {
+        let configured = self.github_token.trim();
+        if !configured.is_empty() {
+            return Some(configured.to_string());
+        }
+        std::env::var(UPDATE_TOKEN_ENV)
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    }
 }
 
 /// Deserialize the annotation map, dropping entries whose key is not a valid IP address so a

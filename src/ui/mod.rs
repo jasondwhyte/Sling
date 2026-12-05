@@ -5,6 +5,7 @@ pub mod radar;
 pub mod settings;
 pub mod table;
 pub mod theme;
+pub mod updates;
 pub mod wafer;
 
 use crate::cidr::compile_profile;
@@ -22,6 +23,7 @@ use crate::ui::radar::{render_orbital_radar, RadarViewState};
 use crate::ui::settings::render_settings_window;
 use crate::ui::table::{render_table_lens, TableViewState};
 use crate::ui::theme::{apply_egui_theme, Palette};
+use crate::ui::updates::{Updater, UpdatesAction};
 use crate::ui::wafer::render_wafer_deck;
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, Stroke};
 use std::net::IpAddr;
@@ -197,6 +199,8 @@ pub struct SlingApp {
     last_save_blocked_toast: Option<Instant>,
     /// A config write was requested this frame; written once at the end of `update`.
     config_dirty: bool,
+    /// Update checks and installs from GitHub Releases.
+    updater: Updater,
 }
 
 /// Minimum width of each pane in the Split lens.
@@ -293,6 +297,7 @@ impl SlingApp {
             saving_blocked,
             last_save_blocked_toast: None,
             config_dirty: false,
+            updater: Updater::new(),
         };
         if needs_dns {
             // `update` shows the "Resolving hostnames…" toast while this is pending.
@@ -570,6 +575,7 @@ impl eframe::App for SlingApp {
             &mut self.filter_text,
             &mut self.focus_filter_next,
             match_count,
+            self.updater.header_badge(&p).as_ref(),
             self.pulse_phase,
             &p,
         );
@@ -579,6 +585,10 @@ impl eframe::App for SlingApp {
             HeaderAction::SelectProfile(id) => self.switch_profile(&id),
             HeaderAction::OpenProfileModal => self.profile_modal.open_from(&self.cfg),
             HeaderAction::OpenSettings => self.settings_open = true,
+            HeaderAction::OpenUpdates => {
+                self.settings_open = true;
+                self.updater.reveal = true;
+            }
             HeaderAction::TriggerSweep => {
                 self.trigger_sweep(snap.paused, "Running full CIDR discovery sweep…");
             }
@@ -827,12 +837,25 @@ impl eframe::App for SlingApp {
 
         // 6. Settings window: changes go to the engine right away and are saved.
         // While a slider is being dragged the file is written once, on release.
-        if render_settings_window(ctx, &mut self.settings_open, &mut self.cfg, &p) {
+        let settings = render_settings_window(
+            ctx,
+            &mut self.settings_open,
+            &mut self.cfg,
+            &mut self.updater,
+            &p,
+        );
+        if settings.changed {
             self.engine
                 .send(EngineCommand::UpdateSettings(EngineSettings::from_config(
                     &self.cfg,
                 )));
             self.settings_unsaved = true;
+        }
+        match settings.updates {
+            UpdatesAction::None => {}
+            UpdatesAction::CheckNow => self.updater.check_now(self.cfg.updates.token(), ctx),
+            UpdatesAction::Install => self.updater.install(self.cfg.updates.token(), ctx),
+            UpdatesAction::OpenPage(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
         }
         if self.settings_unsaved && !ctx.input(|i| i.pointer.any_down()) {
             self.settings_unsaved = false;
@@ -841,6 +864,13 @@ impl eframe::App for SlingApp {
 
         // At most one config write per frame, however many changes asked for one.
         self.flush_persist();
+
+        // Automatic update checks; once a new build is in place, close the window so that
+        // `main` starts it after the config has been saved on exit.
+        if let Some(exe) = self.updater.tick(&self.cfg.updates, ctx) {
+            crate::update::request_restart(exe);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         // Smooth 60fps telemetry animation when live and focused, a lower rate when the
         // window is in the background, low-power idle when paused. A background DNS
