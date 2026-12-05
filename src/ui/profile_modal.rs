@@ -194,7 +194,8 @@ pub fn render_profile_modal(
     egui::Window::new("Manage Profiles & Network Groups")
         .collapsible(false)
         .resizable(true)
-        .default_width(720.0)
+        // Wider than the content needs when the screen allows, so long names stay readable.
+        .default_width(820.0_f32.min(ctx.screen_rect().width() - 40.0).max(560.0))
         .default_height(520.0)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
@@ -292,23 +293,26 @@ pub fn render_profile_modal(
 
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Profile Name:").font(sans(11.5)).color(p.text_secondary));
-                            ui.add_sized(
-                                [220.0, 24.0],
-                                egui::TextEdit::singleline(&mut prof.name).font(sans(12.0)),
-                            );
-                            if ui.button("+ Add Group").clicked() {
-                                let gnum = prof.groups.len() + 1;
-                                let accent = GroupAccent::ALL[(gnum - 1) % GroupAccent::ALL.len()];
-                                prof.groups.push(NetworkGroup {
-                                    id: unique_id("group", prof.groups.iter().map(|g| g.id.as_str())),
-                                    name: format!("Network {}", gnum),
-                                    accent,
-                                    enabled: true,
-                                    targets: Vec::new(),
-                                });
-                                state.group_buffers.push(String::new());
-                                preview_dirty = true;
-                            }
+                            // Button on the right; the name field takes the rest of the row.
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("+ Add Group").clicked() {
+                                    let gnum = prof.groups.len() + 1;
+                                    let accent = GroupAccent::ALL[(gnum - 1) % GroupAccent::ALL.len()];
+                                    prof.groups.push(NetworkGroup {
+                                        id: unique_id("group", prof.groups.iter().map(|g| g.id.as_str())),
+                                        name: format!("Network {}", gnum),
+                                        accent,
+                                        enabled: true,
+                                        targets: Vec::new(),
+                                    });
+                                    state.group_buffers.push(String::new());
+                                    preview_dirty = true;
+                                }
+                                ui.add_sized(
+                                    [ui.available_width(), 24.0],
+                                    egui::TextEdit::singleline(&mut prof.name).font(sans(12.0)),
+                                );
+                            });
                         });
 
                         ui.add_space(4.0);
@@ -344,39 +348,8 @@ pub fn render_profile_modal(
                                                 if ui.checkbox(&mut group.enabled, "").changed() {
                                                     preview_dirty = true;
                                                 }
-                                                // Group names label the preview's issue list.
-                                                if ui
-                                                    .add_sized(
-                                                        [150.0, 22.0],
-                                                        egui::TextEdit::singleline(&mut group.name)
-                                                            .font(sans(11.5)),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    preview_dirty = true;
-                                                }
-
-                                                // Accent color selector pills
-                                                for acc in GroupAccent::ALL {
-                                                    let c = p.group_color(acc);
-                                                    let selected = group.accent == acc;
-                                                    let (r, resp) = ui.allocate_exact_size(
-                                                        Vec2::splat(16.0),
-                                                        egui::Sense::click(),
-                                                    );
-                                                    ui.painter().circle_filled(r.center(), 5.5, c);
-                                                    if selected {
-                                                        ui.painter().circle_stroke(
-                                                            r.center(),
-                                                            7.5,
-                                                            Stroke::new(1.4_f32, p.text_primary),
-                                                        );
-                                                    }
-                                                    if resp.clicked() {
-                                                        group.accent = acc;
-                                                    }
-                                                }
-
+                                                // Right to left: Remove, + Local LAN, the accent pills, then
+                                                // the name field takes whatever width is left.
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
@@ -417,6 +390,42 @@ pub fn render_profile_modal(
                                                                 buf.push('\n');
                                                             }
                                                             buf.push_str(&cidr);
+                                                            preview_dirty = true;
+                                                        }
+
+                                                        // Accent color selector pills (reversed: the layout
+                                                        // runs right to left).
+                                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                                        for &acc in GroupAccent::ALL.iter().rev() {
+                                                            let c = p.group_color(acc);
+                                                            let selected = group.accent == acc;
+                                                            let (r, resp) = ui.allocate_exact_size(
+                                                                Vec2::splat(18.0),
+                                                                egui::Sense::click(),
+                                                            );
+                                                            ui.painter().circle_filled(r.center(), 5.5, c);
+                                                            if selected {
+                                                                ui.painter().circle_stroke(
+                                                                    r.center(),
+                                                                    7.5,
+                                                                    Stroke::new(1.4_f32, p.text_primary),
+                                                                );
+                                                            }
+                                                            if resp.clicked() {
+                                                                group.accent = acc;
+                                                            }
+                                                        }
+                                                        ui.add_space(6.0);
+
+                                                        // Group names label the preview's issue list.
+                                                        if ui
+                                                            .add_sized(
+                                                                [ui.available_width(), 22.0],
+                                                                egui::TextEdit::singleline(&mut group.name)
+                                                                    .font(sans(11.5)),
+                                                            )
+                                                            .changed()
+                                                        {
                                                             preview_dirty = true;
                                                         }
                                                     },

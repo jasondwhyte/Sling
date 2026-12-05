@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[repr(C)]
@@ -147,6 +148,23 @@ pub fn read_arp_table() -> HashMap<Ipv4Addr, String> {
     out
 }
 
+/// Initialises Winsock for this process once. `getnameinfo` fails with WSANOTINITIALISED
+/// unless something has called `WSAStartup`; std only does so when it opens its first socket,
+/// so relying on that would make reverse DNS depend on which code happened to run first.
+/// Winsock reference-counts startups, so this never interferes with std's own call.
+fn ensure_winsock() -> bool {
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAStartup(version_requested: u16, wsa_data: *mut c_void) -> i32;
+    }
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        // WSADATA is about 400 bytes on 64-bit Windows; hand it a larger, 8-byte aligned buffer.
+        let mut wsa_data = [0u64; 128];
+        unsafe { WSAStartup(0x0202, wsa_data.as_mut_ptr() as *mut c_void) == 0 }
+    })
+}
+
 pub fn reverse_dns_win(ip: std::net::IpAddr) -> Option<String> {
     #[repr(C)]
     struct SockAddrIn {
@@ -172,6 +190,9 @@ pub fn reverse_dns_win(ip: std::net::IpAddr) -> Option<String> {
     let std::net::IpAddr::V4(v4) = ip else {
         return None;
     };
+    if !ensure_winsock() {
+        return None;
+    }
     let sa = SockAddrIn {
         sin_family: 2, // AF_INET
         sin_port: 0,

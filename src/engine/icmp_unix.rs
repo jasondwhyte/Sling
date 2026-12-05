@@ -214,14 +214,8 @@ pub fn icmp_ping_v4(target: Ipv4Addr, timeout: Duration) -> Option<f32> {
             let rtt_ms = start.elapsed().as_secs_f32() * 1000.0;
             let n = n as usize;
 
-            let icmp_offset = match kind {
-                SocketKind::Dgram => 0usize,
-                SocketKind::Raw => {
-                    if n < 20 {
-                        continue;
-                    }
-                    ((recv_buf[0] & 0x0F) as usize) * 4
-                }
+            let Some(icmp_offset) = icmp_payload_offset(kind, &recv_buf[..n]) else {
+                continue;
             };
             if n < icmp_offset + 20 {
                 continue;
@@ -247,19 +241,89 @@ pub fn icmp_ping_v4(target: Ipv4Addr, timeout: Duration) -> Option<f32> {
     })
 }
 
+/// Where the ICMP message starts in a received datagram. Raw sockets always deliver the IPv4
+/// header first. Datagram ICMP sockets deliver just the ICMP message on Linux but prepend the
+/// IPv4 header on macOS and the BSDs; an echo reply starts with type 0, while an IPv4 header
+/// starts with version nibble 4, so the two cases cannot be confused.
+fn icmp_payload_offset(kind: SocketKind, pkt: &[u8]) -> Option<usize> {
+    let first = *pkt.first()?;
+    let has_ip_header = kind == SocketKind::Raw || first >> 4 == 4;
+    if !has_ip_header {
+        return Some(0);
+    }
+    let ihl = ((first & 0x0F) as usize) * 4;
+    (first >> 4 == 4 && ihl >= 20 && pkt.len() >= ihl).then_some(ihl)
+}
+
+/// The OS neighbour (ARP) table: IPv4 address -> upper-case `AA:BB:CC:DD:EE:FF` MAC.
+#[cfg(target_os = "linux")]
 pub fn read_arp_table() -> HashMap<Ipv4Addr, String> {
+    match std::fs::read_to_string("/proc/net/arp") {
+        Ok(text) => parse_proc_net_arp(&text),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// The OS neighbour (ARP) table, from `arp -an` (macOS and the BSDs have no /proc/net/arp).
+#[cfg(not(target_os = "linux"))]
+pub fn read_arp_table() -> HashMap<Ipv4Addr, String> {
+    match std::process::Command::new("arp").arg("-an").output() {
+        Ok(out) if out.status.success() => parse_arp_an(&String::from_utf8_lossy(&out.stdout)),
+        _ => HashMap::new(),
+    }
+}
+
+/// Normalises a MAC written with `:` or `-` separators and 1- or 2-digit groups (macOS prints
+/// `0:1b:63:a:b:c`) to `AA:BB:CC:DD:EE:FF`. Rejects all-zero and broadcast addresses.
+fn normalize_mac(raw: &str) -> Option<String> {
+    let groups: Vec<u8> = raw
+        .split([':', '-'])
+        .map(|g| if g.is_empty() || g.len() > 2 { None } else { u8::from_str_radix(g, 16).ok() })
+        .collect::<Option<_>>()?;
+    if groups.len() != 6 || groups.iter().all(|&b| b == 0) || groups.iter().all(|&b| b == 0xFF) {
+        return None;
+    }
+    Some(
+        groups
+            .iter()
+            .map(|b| format!("{:02X}", b))
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
+}
+
+/// Parses BSD/macOS `arp -an` lines: `? (192.168.1.1) at 0:11:22:33:44:55 on en0 ifscope [ethernet]`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn parse_arp_an(text: &str) -> HashMap<Ipv4Addr, String> {
     let mut out = HashMap::new();
-    let Ok(text) = std::fs::read_to_string("/proc/net/arp") else {
-        return out;
-    };
+    for line in text.lines() {
+        let Some(ip) = line
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .and_then(|(ip, _)| ip.parse::<Ipv4Addr>().ok())
+        else {
+            continue;
+        };
+        let Some(mac) = line
+            .split_once(" at ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(normalize_mac)
+        else {
+            continue;
+        };
+        out.insert(ip, mac);
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_net_arp(text: &str) -> HashMap<Ipv4Addr, String> {
+    let mut out = HashMap::new();
     for line in text.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 4 {
-            if let Ok(ip) = cols[0].parse::<Ipv4Addr>() {
-                let mac = cols[3].to_ascii_uppercase();
-                if mac.len() == 17 && mac != "00:00:00:00:00:00" && mac != "FF:FF:FF:FF:FF:FF" {
-                    out.insert(ip, mac);
-                }
+            if let (Ok(ip), Some(mac)) = (cols[0].parse::<Ipv4Addr>(), normalize_mac(cols[3])) {
+                out.insert(ip, mac);
             }
         }
     }
@@ -320,5 +384,49 @@ pub fn reverse_dns_unix(ip: IpAddr) -> Option<String> {
         None
     } else {
         Some(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_icmp_after_optional_ip_header() {
+        let echo_reply = [0u8, 0, 0x12, 0x34, 0, 1, 0, 1];
+        assert_eq!(icmp_payload_offset(SocketKind::Dgram, &echo_reply), Some(0));
+
+        let mut with_header = vec![0x45u8];
+        with_header.extend_from_slice(&[0; 19]);
+        with_header.extend_from_slice(&echo_reply);
+        assert_eq!(icmp_payload_offset(SocketKind::Dgram, &with_header), Some(20));
+        assert_eq!(icmp_payload_offset(SocketKind::Raw, &with_header), Some(20));
+
+        // Truncated or nonsense headers are skipped rather than misread.
+        assert_eq!(icmp_payload_offset(SocketKind::Raw, &with_header[..10]), None);
+        assert_eq!(icmp_payload_offset(SocketKind::Raw, &echo_reply), None);
+        assert_eq!(icmp_payload_offset(SocketKind::Dgram, &[]), None);
+    }
+
+    #[test]
+    fn parses_proc_net_arp() {
+        let text = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                    192.168.1.1      0x1         0x2         a4:2b:b0:11:22:33     *        eth0\n\
+                    192.168.1.9      0x1         0x0         00:00:00:00:00:00     *        eth0\n";
+        let t = parse_proc_net_arp(text);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[&Ipv4Addr::new(192, 168, 1, 1)], "A4:2B:B0:11:22:33");
+    }
+
+    #[test]
+    fn parses_bsd_arp_an() {
+        let text = "? (192.168.1.1) at 0:1b:63:a:b:c on en0 ifscope [ethernet]\n\
+                    ? (192.168.1.7) at (incomplete) on en0 ifscope [ethernet]\n\
+                    ? (192.168.1.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]\n\
+                    router.lan (192.168.1.254) at a4:2b:b0:11:22:33 on en0 ifscope permanent [ethernet]\n";
+        let t = parse_arp_an(text);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[&Ipv4Addr::new(192, 168, 1, 1)], "00:1B:63:0A:0B:0C");
+        assert_eq!(t[&Ipv4Addr::new(192, 168, 1, 254)], "A4:2B:B0:11:22:33");
     }
 }

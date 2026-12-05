@@ -5,6 +5,8 @@ pub enum FilterToken {
     Loss,
     Alive,
     Down,
+    /// Never answered (swept addresses with no host behind them yet).
+    Idle,
     Degraded,
     Pinned,
     RttLt(f32),
@@ -33,6 +35,8 @@ impl HostFilter {
                 tokens.push(FilterToken::Alive);
             } else if low == "down" || low == "dead" || low == "offline" {
                 tokens.push(FilterToken::Down);
+            } else if low == "idle" || low == "unknown" || low == "unseen" {
+                tokens.push(FilterToken::Idle);
             } else if low == "degraded" || low == "warn" || low == "slow" {
                 tokens.push(FilterToken::Degraded);
             } else if low == "pinned" || low == "pin" || low == "star" {
@@ -78,7 +82,10 @@ impl HostFilter {
             let ok = match tok {
                 FilterToken::Loss => host.recent_loss_pct() > 0.0 || host.consecutive_losses > 0,
                 FilterToken::Alive => host.status.is_reachable(),
-                FilterToken::Down => matches!(host.status, HostStatus::Down | HostStatus::Unknown),
+                // "down" is a host that answered before and is offline now; "idle" is one that
+                // never answered, including a configured endpoint already marked Down.
+                FilterToken::Down => host.status == HostStatus::Down && host.ever_seen,
+                FilterToken::Idle => !host.ever_seen && !host.status.is_reachable(),
                 FilterToken::Degraded => host.status == HostStatus::Degraded,
                 FilterToken::Pinned => ann.map(|a| a.pinned).unwrap_or(false),
                 FilterToken::RttLt(v) => host.last_rtt_ms.map(|r| r < *v).unwrap_or(false),
@@ -175,5 +182,40 @@ mod tests {
         };
         assert!(HostFilter::parse("my-dns").matches(&h, Some(&ann)));
         assert!(HostFilter::parse("cloudflare").matches(&h, Some(&ann)));
+    }
+
+    #[test]
+    fn down_matches_only_hosts_that_went_offline() {
+        let entry = |last: u8, explicit: bool| TargetEntry {
+            ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, last)),
+            group_name: "LAN".into(),
+            group_index: 0,
+            group_accent: GroupAccent::Cyan,
+            is_explicit_endpoint: explicit,
+            input_label: None,
+            sector_slot: 0.5,
+        };
+        let now = Instant::now();
+        let never_seen = HostTelemetry::from_entry(&entry(30, false));
+        let mut went_down = HostTelemetry::from_entry(&entry(31, false));
+        went_down.record_probe(Some(1.0), ProbeMethod::Icmp, now);
+        for _ in 0..3 {
+            went_down.record_probe(None, ProbeMethod::Icmp, now);
+        }
+
+        // A configured endpoint is marked Down after its first miss, but it never answered.
+        let mut silent_endpoint = HostTelemetry::from_entry(&entry(32, true));
+        silent_endpoint.record_probe(None, ProbeMethod::Icmp, now);
+        assert_eq!(silent_endpoint.status, HostStatus::Down);
+
+        let down = HostFilter::parse("down");
+        assert!(down.matches(&went_down, None));
+        assert!(!down.matches(&never_seen, None), "an empty address is not 'down'");
+        assert!(!down.matches(&silent_endpoint, None), "it never went offline");
+
+        let idle = HostFilter::parse("idle");
+        assert!(idle.matches(&never_seen, None));
+        assert!(idle.matches(&silent_endpoint, None));
+        assert!(!idle.matches(&went_down, None));
     }
 }

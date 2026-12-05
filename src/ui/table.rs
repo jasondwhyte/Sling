@@ -1,6 +1,8 @@
 use crate::filter::HostFilter;
 use crate::model::{service_name, EngineSnapshot, HostAnnotation, HostStatus, HostTelemetry};
-use crate::ui::theme::{format_rtt, mono, paint_device_glyph, sans, with_alpha, Palette};
+use crate::ui::theme::{
+    format_rtt, mono, paint_device_glyph, paint_elided, sans, with_alpha, Palette,
+};
 use crate::ui::wafer::paint_mini_sparkline;
 use eframe::egui::{self, CornerRadius, Rect, Sense, Stroke, Vec2};
 use std::borrow::Cow;
@@ -102,9 +104,11 @@ pub fn render_table_lens(
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(0))
                 .show(ui, |ui| {
-                    // Columns that fit the table width; the rest are left out of both the header
-                    // and the rows, so the header never pushes the table past its container.
-                    let n_cols = visible_columns(ui.available_width());
+                    // One column layout for the header and every row, so they always line up;
+                    // columns that do not fit are dropped from the right, spare width is shared
+                    // out to the text columns.
+                    let cols = layout_columns(ui.available_width());
+
                     // Column header row
                     let hdr_h = 30.0;
                     let (hdr_rect, _) =
@@ -118,40 +122,15 @@ pub fn render_table_lens(
                         [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
                         Stroke::new(1.0_f32, p.border),
                     );
-
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(hdr_rect), |ui| {
-                        ui.horizontal_centered(|ui| {
-                            ui.add_space(10.0);
-                            header_btn(ui, "ST", 26.0, SortColumn::Status, state, p);
-                            if n_cols > 0 {
-                                header_btn(ui, "IP ADDRESS", 122.0, SortColumn::Ip, state, p);
-                            }
-                            if n_cols > 1 {
-                                header_btn(ui, "HOST / ALIAS", 155.0, SortColumn::Name, state, p);
-                            }
-                            if n_cols > 2 {
-                                header_btn(ui, "GROUP", 104.0, SortColumn::Group, state, p);
-                            }
-                            if n_cols > 3 {
-                                header_btn(ui, "RTT", 68.0, SortColumn::Rtt, state, p);
-                            }
-                            if n_cols > 4 {
-                                ui.add_sized([60.0, 20.0], egui::Label::new(egui::RichText::new("WAVE").font(mono(9.5)).color(p.text_muted)));
-                            }
-                            if n_cols > 5 {
-                                header_btn(ui, "JIT", 56.0, SortColumn::Jitter, state, p);
-                            }
-                            if n_cols > 6 {
-                                header_btn(ui, "LOSS", 54.0, SortColumn::Loss, state, p);
-                            }
-                            if n_cols > 7 {
-                                ui.add_sized([120.0, 20.0], egui::Label::new(egui::RichText::new("VENDOR").font(mono(9.5)).color(p.text_muted)));
-                            }
-                            if n_cols > 8 {
-                                ui.label(egui::RichText::new("SERVICES").font(mono(9.5)).color(p.text_muted));
-                            }
-                        });
-                    });
+                    let st_rect = Rect::from_min_size(hdr_rect.min, Vec2::new(LEAD_W, hdr_h));
+                    header_cell(ui, st_rect, "ST", Some(SortColumn::Status), state, p);
+                    for c in &cols {
+                        let cell = Rect::from_min_size(
+                            egui::Pos2::new(hdr_rect.left() + c.x, hdr_rect.top()),
+                            Vec2::new(c.w, hdr_h),
+                        );
+                        header_cell(ui, cell, c.spec.title, c.spec.sort, state, p);
+                    }
 
                     // Virtualized rows via show_rows for ultra-fast 60fps scrolling even with 1000+ hosts
                     let row_h = 30.0;
@@ -183,124 +162,17 @@ pub fn render_table_lens(
                                 );
 
                                 let col = p.rtt_color(host.last_rtt_ms, host.status);
-                                // Clip cell text to the visible columns (see `n_cols`).
-                                let painter = ui.painter_at(rrect.with_max_x(columns_right(rrect, n_cols)));
+                                let painter = ui.painter_at(rrect);
 
                                 // Device glyph
                                 let g_rect = Rect::from_center_size(
-                                    egui::Pos2::new(rrect.left() + 21.0, rrect.center().y),
+                                    egui::Pos2::new(rrect.left() + LEAD_W * 0.5, rrect.center().y),
                                     Vec2::splat(14.0),
                                 );
                                 paint_device_glyph(&painter, g_rect, host.device_kind, col);
 
-                                let mut x = rrect.left() + 42.0;
-                                let cy = rrect.center().y;
-
-                                // IP
-                                painter.text(
-                                    egui::Pos2::new(x, cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    host.ip.to_string(),
-                                    mono(11.5),
-                                    p.text_primary,
-                                );
-                                x += 130.0;
-
-                                // Name / Alias
-                                let nm = host.display_name(ann);
-                                let nm_disp = if nm.is_empty() { "—" } else { nm };
-                                painter.text(
-                                    egui::Pos2::new(x, cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    truncate(nm_disp, 20),
-                                    sans(11.5),
-                                    if nm.is_empty() { p.text_muted } else { p.text_primary },
-                                );
-                                x += 163.0;
-
-                                // Group
-                                painter.text(
-                                    egui::Pos2::new(x, cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    truncate(&host.group_name, 13),
-                                    sans(11.0),
-                                    p.group_color(host.group_accent),
-                                );
-                                x += 112.0;
-
-                                // RTT
-                                painter.text(
-                                    egui::Pos2::new(x, cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    format_rtt(host.last_rtt_ms),
-                                    mono(11.5),
-                                    col,
-                                );
-                                x += 74.0;
-
-                                // Inline mini sparkline
-                                let sp_rect = Rect::from_min_size(
-                                    egui::Pos2::new(x, rrect.top() + 7.0),
-                                    Vec2::new(54.0, row_h - 14.0),
-                                );
-                                paint_mini_sparkline(&painter, sp_rect, host, col, p);
-                                x += 68.0;
-
-                                // Jitter
-                                painter.text(
-                                    egui::Pos2::new(x, cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    if host.ever_seen {
-                                        format!("{:.1}ms", host.jitter_ms)
-                                    } else {
-                                        "--".into()
-                                    },
-                                    mono(10.5),
-                                    p.text_secondary,
-                                );
-                                x += 64.0;
-
-                                // Loss
-                                let loss = host.recent_loss_pct();
-                                painter.text(
-                                    egui::Pos2::new(x, cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    if host.sent_count > 0 {
-                                        format!("{:.0}%", loss)
-                                    } else {
-                                        "--".into()
-                                    },
-                                    mono(10.5),
-                                    if loss > 0.0 { p.crimson } else { p.text_muted },
-                                );
-                                x += 62.0;
-
-                                // Vendor
-                                let vend = host.vendor.as_deref().unwrap_or("—");
-                                painter.text(
-                                    egui::Pos2::new(x, cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    truncate(vend, 16),
-                                    sans(10.5),
-                                    if host.vendor.is_some() { p.text_secondary } else { p.text_muted },
-                                );
-                                x += 128.0;
-
-                                // Services
-                                if !host.open_ports.is_empty() && x < rrect.right() - 20.0 {
-                                    let svcs: Vec<String> = host
-                                        .open_ports
-                                        .iter()
-                                        .take(5)
-                                        .map(|&pt| format!("{}:{}", pt, service_name(pt)))
-                                        .collect();
-                                    painter.text(
-                                        egui::Pos2::new(x, cy),
-                                        egui::Align2::LEFT_CENTER,
-                                        svcs.join("  "),
-                                        mono(9.5),
-                                        p.cyan,
-                                    );
+                                for c in &cols {
+                                    paint_cell(&painter, rrect, c, host, ann, col, p);
                                 }
 
                                 if resp.clicked() {
@@ -312,57 +184,338 @@ pub fn render_table_lens(
         });
 }
 
-/// Right edge, relative to the row's left edge, of each data column after the status glyph:
-/// IP, host / alias, group, RTT, wave, jitter, loss, vendor, services (minimum useful width).
-const COLUMN_ENDS: [f32; 9] = [172.0, 335.0, 447.0, 521.0, 589.0, 653.0, 715.0, 843.0, 903.0];
+/// Width of the leading status-glyph column.
+const LEAD_W: f32 = 42.0;
+/// Left padding of text inside a cell.
+const CELL_PAD: f32 = 8.0;
 
-/// Number of leading data columns that fit completely in a table `width` px wide.
-fn visible_columns(width: f32) -> usize {
-    COLUMN_ENDS.iter().take_while(|&&end| end <= width).count()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Ip,
+    Name,
+    Group,
+    Rtt,
+    Wave,
+    Jitter,
+    Loss,
+    Vendor,
+    Services,
 }
 
-/// Right clip edge for a row's cell text when `n_cols` columns are visible: the end of the
-/// last visible fixed column, or the row's own right edge once the free-width services
-/// column is shown.
-fn columns_right(row: Rect, n_cols: usize) -> f32 {
-    if n_cols >= COLUMN_ENDS.len() {
-        row.right()
-    } else if n_cols == 0 {
-        row.left() + 42.0
-    } else {
-        (row.left() + COLUMN_ENDS[n_cols - 1]).min(row.right())
+#[derive(Debug, Clone, Copy)]
+struct ColumnSpec {
+    col: Column,
+    title: &'static str,
+    sort: Option<SortColumn>,
+    /// Narrowest useful width; the column is hidden when it cannot get this much.
+    min: f32,
+    /// Share of the spare width this column takes (0 = fixed width).
+    flex: f32,
+    /// Widest the column grows.
+    max: f32,
+}
+
+/// Table columns, left to right; columns are dropped from the right when space runs out.
+const COLUMNS: [ColumnSpec; 9] = [
+    ColumnSpec {
+        col: Column::Ip,
+        title: "IP ADDRESS",
+        sort: Some(SortColumn::Ip),
+        min: 120.0,
+        flex: 0.5,
+        max: 260.0,
+    },
+    ColumnSpec {
+        col: Column::Name,
+        title: "HOST / ALIAS",
+        sort: Some(SortColumn::Name),
+        min: 140.0,
+        flex: 3.0,
+        max: 360.0,
+    },
+    ColumnSpec {
+        col: Column::Group,
+        title: "GROUP",
+        sort: Some(SortColumn::Group),
+        min: 100.0,
+        flex: 1.5,
+        max: 240.0,
+    },
+    ColumnSpec {
+        col: Column::Rtt,
+        title: "RTT",
+        sort: Some(SortColumn::Rtt),
+        min: 76.0,
+        flex: 0.0,
+        max: 76.0,
+    },
+    ColumnSpec {
+        col: Column::Wave,
+        title: "WAVE",
+        sort: None,
+        min: 68.0,
+        flex: 0.6,
+        max: 140.0,
+    },
+    ColumnSpec {
+        col: Column::Jitter,
+        title: "JIT",
+        sort: Some(SortColumn::Jitter),
+        min: 66.0,
+        flex: 0.0,
+        max: 66.0,
+    },
+    ColumnSpec {
+        col: Column::Loss,
+        title: "LOSS",
+        sort: Some(SortColumn::Loss),
+        min: 60.0,
+        flex: 0.0,
+        max: 60.0,
+    },
+    ColumnSpec {
+        col: Column::Vendor,
+        title: "VENDOR",
+        sort: None,
+        min: 120.0,
+        flex: 1.2,
+        max: 220.0,
+    },
+    ColumnSpec {
+        col: Column::Services,
+        title: "SERVICES",
+        sort: None,
+        min: 100.0,
+        flex: 3.0,
+        max: f32::INFINITY,
+    },
+];
+
+/// A visible column: its spec, left edge relative to the table's left edge, and width.
+#[derive(Debug, Clone, Copy)]
+struct PlacedColumn {
+    spec: ColumnSpec,
+    x: f32,
+    w: f32,
+}
+
+/// Lays the columns out across a table `width` px wide: as many leading columns as fit at
+/// their minimum width, then spare width shared by `flex` (capped at `max`).
+fn layout_columns(width: f32) -> Vec<PlacedColumn> {
+    let mut used = LEAD_W;
+    let mut visible = Vec::new();
+    for spec in COLUMNS {
+        if used + spec.min > width {
+            break;
+        }
+        used += spec.min;
+        visible.push(spec);
     }
+    let mut widths: Vec<f32> = visible.iter().map(|s| s.min).collect();
+    // Share the spare width; a column that hits its max hands the rest to the others.
+    let mut spare = (width - used).max(0.0);
+    for _ in 0..visible.len() {
+        let flex_total: f32 = visible
+            .iter()
+            .zip(&widths)
+            .filter(|(s, w)| s.flex > 0.0 && **w < s.max)
+            .map(|(s, _)| s.flex)
+            .sum();
+        if spare < 0.5 || flex_total <= 0.0 {
+            break;
+        }
+        let mut given = 0.0;
+        for (s, w) in visible.iter().zip(widths.iter_mut()) {
+            if s.flex > 0.0 && *w < s.max {
+                let add = (spare * s.flex / flex_total).min(s.max - *w);
+                *w += add;
+                given += add;
+            }
+        }
+        spare -= given;
+    }
+    let mut x = LEAD_W;
+    visible
+        .into_iter()
+        .zip(widths)
+        .map(|(spec, w)| {
+            let placed = PlacedColumn { spec, x, w };
+            x += w;
+            placed
+        })
+        .collect()
 }
 
-fn header_btn(
+fn header_cell(
     ui: &mut egui::Ui,
-    label: &str,
-    width: f32,
-    col: SortColumn,
+    rect: Rect,
+    title: &str,
+    sort: Option<SortColumn>,
     state: &mut TableViewState,
     p: &Palette,
 ) {
-    let active = state.sort_col == col;
+    let active = sort.is_some_and(|c| c == state.sort_col);
+    let mut hovered = false;
+    if let Some(col) = sort {
+        let resp = ui.interact(rect, ui.id().with(("table_hdr", title)), Sense::click());
+        hovered = resp.hovered();
+        if resp.clicked() {
+            if state.sort_col == col {
+                state.sort_asc = !state.sort_asc;
+            } else {
+                state.sort_col = col;
+                state.sort_asc = true;
+            }
+        }
+    }
     let text = if active {
-        format!("{} {}", label, if state.sort_asc { "▲" } else { "▼" })
+        format!("{} {}", title, if state.sort_asc { "▲" } else { "▼" })
     } else {
-        label.to_string()
+        title.to_string()
     };
-    let resp = ui.add_sized(
-        [width, 20.0],
-        egui::Button::new(
-            egui::RichText::new(text)
-                .font(mono(9.5))
-                .color(if active { p.accent } else { p.text_muted }),
-        )
-        .frame(false),
+    let color = if active {
+        p.accent
+    } else if hovered {
+        p.text_secondary
+    } else {
+        p.text_muted
+    };
+    let (x, align) = if title == "ST" {
+        (rect.center().x, egui::Align2::CENTER_CENTER)
+    } else {
+        (rect.left() + CELL_PAD, egui::Align2::LEFT_CENTER)
+    };
+    paint_elided(
+        ui.painter(),
+        egui::Pos2::new(x, rect.center().y),
+        align,
+        text,
+        mono(9.5),
+        color,
+        rect.width() - CELL_PAD,
     );
-    if resp.clicked() {
-        if state.sort_col == col {
-            state.sort_asc = !state.sort_asc;
-        } else {
-            state.sort_col = col;
-            state.sort_asc = true;
+}
+
+fn paint_cell(
+    painter: &egui::Painter,
+    row: Rect,
+    c: &PlacedColumn,
+    host: &HostTelemetry,
+    ann: Option<&HostAnnotation>,
+    rtt_col: egui::Color32,
+    p: &Palette,
+) {
+    let x = row.left() + c.x + CELL_PAD;
+    let max_w = (c.w - CELL_PAD * 2.0).max(1.0);
+    let pos = egui::Pos2::new(x, row.center().y);
+    let left = egui::Align2::LEFT_CENTER;
+    match c.spec.col {
+        Column::Ip => {
+            paint_elided(
+                painter,
+                pos,
+                left,
+                host.ip.to_string(),
+                mono(11.5),
+                p.text_primary,
+                max_w,
+            );
+        }
+        Column::Name => {
+            let nm = host.display_name(ann);
+            let (text, color) = if nm.is_empty() {
+                ("—", p.text_muted)
+            } else {
+                (nm, p.text_primary)
+            };
+            paint_elided(painter, pos, left, text, sans(11.5), color, max_w);
+        }
+        Column::Group => {
+            paint_elided(
+                painter,
+                pos,
+                left,
+                host.group_name.as_str(),
+                sans(11.0),
+                p.group_color(host.group_accent),
+                max_w,
+            );
+        }
+        Column::Rtt => {
+            paint_elided(
+                painter,
+                pos,
+                left,
+                format_rtt(host.last_rtt_ms),
+                mono(11.5),
+                rtt_col,
+                max_w,
+            );
+        }
+        Column::Wave => {
+            let sp_rect = Rect::from_min_size(
+                egui::Pos2::new(x, row.top() + 7.0),
+                Vec2::new(max_w, row.height() - 14.0),
+            );
+            paint_mini_sparkline(painter, sp_rect, host, rtt_col, p);
+        }
+        Column::Jitter => {
+            let text = if host.ever_seen {
+                format!("{:.1}ms", host.jitter_ms)
+            } else {
+                "--".into()
+            };
+            paint_elided(
+                painter,
+                pos,
+                left,
+                text,
+                mono(10.5),
+                p.text_secondary,
+                max_w,
+            );
+        }
+        Column::Loss => {
+            let loss = host.recent_loss_pct();
+            let text = if host.sent_count > 0 {
+                format!("{:.0}%", loss)
+            } else {
+                "--".into()
+            };
+            paint_elided(
+                painter,
+                pos,
+                left,
+                text,
+                mono(10.5),
+                if loss > 0.0 { p.crimson } else { p.text_muted },
+                max_w,
+            );
+        }
+        Column::Vendor => {
+            let (text, color) = match host.vendor.as_deref() {
+                Some(v) => (v, p.text_secondary),
+                None => ("—", p.text_muted),
+            };
+            paint_elided(painter, pos, left, text, sans(10.5), color, max_w);
+        }
+        Column::Services => {
+            if !host.open_ports.is_empty() {
+                let svcs: Vec<String> = host
+                    .open_ports
+                    .iter()
+                    .map(|&pt| format!("{}:{}", pt, service_name(pt)))
+                    .collect();
+                paint_elided(
+                    painter,
+                    pos,
+                    left,
+                    svcs.join("  "),
+                    mono(9.5),
+                    p.cyan,
+                    max_w,
+                );
+            }
         }
     }
 }
@@ -385,9 +538,9 @@ fn sort_key<'a>(
     match col {
         SortColumn::Status => SortKey::Rank(status_rank(h.status)),
         SortColumn::Ip => SortKey::Ip,
-        SortColumn::Name => {
-            SortKey::Text(Cow::Owned(h.display_name(annotations.get(&h.ip)).to_ascii_lowercase()))
-        }
+        SortColumn::Name => SortKey::Text(Cow::Owned(
+            h.display_name(annotations.get(&h.ip)).to_ascii_lowercase(),
+        )),
         SortColumn::Group => SortKey::Text(Cow::Borrowed(h.group_name.as_str())),
         SortColumn::Rtt => SortKey::Num(h.last_rtt_ms.unwrap_or(f32::INFINITY)),
         SortColumn::Jitter => SortKey::Num(h.jitter_ms),
@@ -430,38 +583,47 @@ fn status_rank(s: HostStatus) -> u8 {
     }
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{GroupAccent, ProbeMethod, TargetEntry};
     use std::time::Instant;
 
-    #[test]
-    fn visible_columns_drop_from_the_right() {
-        assert_eq!(visible_columns(0.0), 0);
-        assert_eq!(visible_columns(812.0), 7); // 840 px window: through LOSS
-        assert_eq!(visible_columns(896.0), 8); // 1240 px with inspector: through VENDOR
-        assert_eq!(visible_columns(1212.0), 9);
-        assert!(COLUMN_ENDS.windows(2).all(|w| w[0] < w[1]));
+    fn titles(width: f32) -> Vec<&'static str> {
+        layout_columns(width).iter().map(|c| c.spec.title).collect()
     }
 
     #[test]
-    fn row_clip_stays_inside_row() {
-        let row = Rect::from_min_max(egui::Pos2::new(14.0, 0.0), egui::Pos2::new(826.0, 30.0));
-        let n = visible_columns(row.width());
-        assert_eq!(columns_right(row, n), 14.0 + 715.0);
-        assert_eq!(columns_right(row, COLUMN_ENDS.len()), row.right());
-        assert!(columns_right(row, 0) <= row.right());
+    fn columns_drop_from_the_right_and_never_overflow() {
+        assert!(titles(0.0).is_empty());
+        assert_eq!(titles(LEAD_W + 120.0), vec!["IP ADDRESS"]);
+        let all = titles(1600.0);
+        assert_eq!(all.len(), COLUMNS.len());
+        assert_eq!(all.last(), Some(&"SERVICES"));
+        for w in [300.0, 520.0, 812.0, 896.0, 1212.0, 1890.0, 3000.0] {
+            let cols = layout_columns(w);
+            let right = cols.last().map(|c| c.x + c.w).unwrap_or(LEAD_W);
+            assert!(right <= w + 0.01, "width {}: columns end at {}", w, right);
+            // Contiguous, in order, each at least its minimum.
+            let mut x = LEAD_W;
+            for c in &cols {
+                assert!((c.x - x).abs() < 0.01);
+                assert!(c.w + 0.01 >= c.spec.min && c.w <= c.spec.max + 0.01);
+                x += c.w;
+            }
+        }
+    }
+
+    #[test]
+    fn spare_width_goes_to_text_columns() {
+        let cols = layout_columns(1890.0);
+        let w = |t: &str| cols.iter().find(|c| c.spec.title == t).unwrap().w;
+        assert!(w("HOST / ALIAS") > 140.0);
+        assert!(w("GROUP") > 100.0);
+        assert_eq!(w("RTT"), 76.0, "fixed columns keep their width");
+        // With every column showing, the table is filled to the edge (services is unbounded).
+        let last = cols.last().unwrap();
+        assert!((last.x + last.w - 1890.0).abs() < 0.5);
     }
 
     fn host(last: u8, group: &str, label: Option<&str>) -> HostTelemetry {

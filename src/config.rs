@@ -116,11 +116,20 @@ pub fn build_starter_config() -> AppConfig {
         profiles: vec![starter_profile, multi_vlan_template],
         annotations: HashMap::new(),
         service_scan: true,
+        tcp_sweep_fallback: true,
     }
 }
 
-/// Resolve portable sidecar path (`<exe_dir>/sling.json`) if present or writable;
-/// otherwise fall back cleanly to standard OS user config path.
+/// Where the config lives:
+///
+/// 1. `--config <path>` when given.
+/// 2. A `sling.json` next to the executable if one exists (portable mode on any OS; create an
+///    empty file there to opt in).
+/// 3. On Windows, a new `sling.json` next to the executable when that folder is writable, so
+///    the portable `.exe` keeps its settings with it.
+/// 4. Otherwise the OS config folder (`%APPDATA%\Sling`, `$XDG_CONFIG_HOME/sling` or
+///    `~/.config/sling`). On Linux and macOS the binary usually sits in a shared `bin` folder,
+///    which is no place for settings even when it happens to be writable.
 pub fn resolve_config_storage(cli_override: Option<&Path>) -> ConfigStorage {
     if let Some(p) = cli_override {
         return ConfigStorage {
@@ -132,7 +141,7 @@ pub fn resolve_config_storage(cli_override: Option<&Path>) -> ConfigStorage {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sidecar = dir.join("sling.json");
-            if sidecar.exists() || dir_is_writable(dir) {
+            if sidecar.exists() || (cfg!(windows) && dir_is_writable(dir)) {
                 return ConfigStorage {
                     path: sidecar,
                     is_portable_sidecar: true,
@@ -145,6 +154,33 @@ pub fn resolve_config_storage(cli_override: Option<&Path>) -> ConfigStorage {
         path: fallback_os_config_path(),
         is_portable_sidecar: false,
     }
+}
+
+/// Folder that export snapshots are saved to: next to a portable config, otherwise the user's
+/// Downloads folder (or home folder), falling back to the config folder.
+pub fn export_dir(storage: &ConfigStorage) -> PathBuf {
+    let config_dir = || {
+        storage
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    if storage.is_portable_sidecar {
+        return config_dir();
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let downloads = std::env::var_os("XDG_DOWNLOAD_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join("Downloads")));
+    downloads
+        .filter(|d| d.is_dir())
+        .or(home.filter(|h| h.is_dir()))
+        .unwrap_or_else(config_dir)
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
@@ -218,7 +254,10 @@ fn load_or_create_config_with(
     backup: impl Fn(&Path) -> Result<PathBuf, String>,
 ) -> LoadedConfig {
     let path = &storage.path;
-    if !path.exists() {
+    // A missing or empty file (e.g. one created by hand to opt into portable mode) gets a
+    // fresh starter config without a backup or warning.
+    let is_blank = fs::read_to_string(path).is_ok_and(|raw| raw.trim().is_empty());
+    if !path.exists() || is_blank {
         let cfg = build_starter_config();
         let warning = save_config(storage, &cfg)
             .err()
@@ -510,5 +549,31 @@ mod tests {
         assert_eq!(loaded.config.annotations.len(), 1);
         let nas: IpAddr = "192.168.1.20".parse().unwrap();
         assert_eq!(loaded.config.annotations[&nas].alias.as_deref(), Some("nas"));
+    }
+
+    #[test]
+    fn empty_config_file_is_treated_as_new() {
+        let tmp = TempDir::new("empty");
+        let storage = storage_in(&tmp.0);
+        fs::write(&storage.path, "  \n").unwrap();
+        let loaded = load_or_create_config(&storage);
+        assert!(loaded.created_starter);
+        assert!(loaded.warning.is_none());
+        assert!(backups_in(&tmp.0).is_empty(), "nothing to back up");
+        assert!(fs::read_to_string(&storage.path).unwrap().contains("schema_version"));
+    }
+
+    #[test]
+    fn portable_exports_go_next_to_the_config() {
+        let tmp = TempDir::new("exports");
+        let storage = storage_in(&tmp.0);
+        assert_eq!(export_dir(&storage), tmp.0);
+        let os = ConfigStorage {
+            path: tmp.0.join("cfg").join("sling.json"),
+            is_portable_sidecar: false,
+        };
+        // Not portable: never the hidden config folder unless nothing else exists.
+        let dir = export_dir(&os);
+        assert!(dir.is_dir() || dir == tmp.0.join("cfg"), "{}", dir.display());
     }
 }

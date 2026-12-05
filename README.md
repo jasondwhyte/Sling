@@ -11,15 +11,15 @@
   - **Obsidian & Daylight Themes**: Deep matte obsidian telemetry aesthetic with a one-click Daylight toggle (`T`).
 - **Profile-Based Multi-Subnet Monitor**
   - Define named profiles with groups of CIDRs (`/20`–`/32`), IP ranges (`10.0.0.1-50`), single IPs with `# labels`, and hostnames.
-  - Auto-seeds an instant-alive Starter Profile (primary local LAN `/24` + Global Edge beacons) on first run, stored in a portable sidecar `sling.json`.
+  - Auto-seeds an instant-alive Starter Profile (primary local LAN `/24` + Global Edge beacons) on first run. On Windows it is stored in a portable `sling.json` next to `sling.exe` (when that folder is writable); on Linux in `~/.config/sling/sling.json`. Put a `sling.json` (even an empty one) next to the binary to use portable mode on any OS, or pass `--config <path>`.
 - **Zero-Root Hybrid Probing + Smart Micro-Enrichment**
   - **Windows**: Unprivileged Win32 `IcmpSendEcho` (`iphlpapi.dll`) + `GetIpNetTable` ARP.
   - **Linux (Debian/Arch)**: Unprivileged `SOCK_DGRAM` `IPPROTO_ICMP` (with `SOCK_RAW` fallback) + `/proc/net/arp`.
   - **Universal TCP Handshake RTT Fallback**: Detects firewalled hosts via `SYN-ACK` and `TCP-RST` timing.
   - **Micro-Enrichment**: Async mDNS PTR (`5353`), NetBIOS Node Status (`137`), reverse DNS, embedded IEEE OUI vendor lookup, and 15 signature service ports mapped to custom GPU vector device glyphs.
 - **Smart Filter & Portable Export**
-  - `Ctrl+K` / `/` instant query bar supporting fuzzy search and predicates (`<5ms`, `>50ms`, `loss`, `alive`, `down`, `pinned`, `port:22`, `vendor:apple`, `group:lan`).
-  - Export clean JSON or CSV snapshots to disk or clipboard.
+  - `Ctrl+K` / `/` instant query bar supporting fuzzy search and predicates (`<5ms`, `>50ms`, `loss`, `alive`, `down` (went offline), `idle` (never answered), `pinned`, `port:22`, `vendor:apple`, `group:lan`).
+  - Export clean JSON or CSV snapshots to the clipboard or to disk (your Downloads folder, or next to a portable `sling.json`).
 
 ## Keyboard Shortcuts
 
@@ -30,6 +30,7 @@
 | `S` | Trigger full CIDR discovery sweep |
 | `Space` | Pause / Resume live Smart Pulse |
 | `T` | Toggle Obsidian / Daylight theme |
+| `Ctrl+,` | Settings (service port checks, TCP sweep fallback, ping interval, background sweep) |
 | `Esc` | Close modal, clear filter, or close Host Inspector |
 
 ## Build From Source

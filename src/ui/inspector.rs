@@ -362,7 +362,7 @@ pub fn render_inspector_panel(
                     if host.open_ports.is_empty() {
                         ui.label(
                             egui::RichText::new(if host.enriched && !snap.service_scan {
-                                "Service scan disabled in config"
+                                "Service scan is off (Settings, Ctrl+,)"
                             } else if host.enriched {
                                 "No signature ports open"
                             } else {

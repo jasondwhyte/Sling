@@ -1,7 +1,6 @@
 use crate::engine::probe::system_reverse_dns;
-use crate::model::{classify_device, is_private_ip, DeviceKind};
+use crate::model::is_private_ip;
 use crate::oui::lookup_vendor;
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -26,27 +25,16 @@ pub struct EnrichmentResult {
     pub mac: Option<String>,
     pub vendor: Option<String>,
     pub open_ports: Vec<u16>,
-    pub device_kind: DeviceKind,
 }
 
-/// Discover hostname, MAC/vendor and (when `service_scan` is true) open signature ports for
-/// `ip`. `hostname` in the result only ever holds a discovered name; `existing_label` (the
-/// user's label from the target spec) is used solely as a keyword hint for device
-/// classification when nothing was discovered.
-pub fn enrich_host(
-    ip: IpAddr,
-    is_explicit_endpoint: bool,
-    existing_label: Option<&str>,
-    arp_cache: &HashMap<Ipv4Addr, String>,
-    service_scan: bool,
-) -> EnrichmentResult {
+/// Discover hostname, vendor (from `mac`, which the caller looked up in the OS ARP table) and,
+/// when `service_scan` is true, open signature ports for `ip`. `hostname` in the result only
+/// ever holds a discovered name. The device kind is derived from the result by
+/// `HostTelemetry::refresh_device_kind` when it is applied.
+pub fn enrich_host(ip: IpAddr, mac: Option<String>, service_scan: bool) -> EnrichmentResult {
     let private = is_private_ip(ip);
 
-    // 1. MAC & OUI vendor from local ARP table
-    let mac = match ip {
-        IpAddr::V4(v4) => arp_cache.get(&v4).cloned(),
-        IpAddr::V6(_) => None,
-    };
+    // 1. MAC (from the OS ARP table, looked up by the caller) & OUI vendor
     let vendor = mac.as_deref().and_then(lookup_vendor).map(|s| s.to_string());
 
     // 2. Hostname discovery: try fast LAN mDNS PTR + NetBIOS Node Status, then system rDNS
@@ -76,21 +64,12 @@ pub fn enrich_host(
         }
     }
 
-    let device_kind = classify_device(
-        ip,
-        is_explicit_endpoint,
-        &open_ports,
-        vendor.as_deref(),
-        hostname.as_deref().or(existing_label),
-    );
-
     EnrichmentResult {
         ip,
         hostname,
         mac,
         vendor,
         open_ports,
-        device_kind,
     }
 }
 
@@ -411,15 +390,12 @@ mod tests {
             .iter()
             .find_map(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).ok().map(|l| (port, l)));
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let arp = HashMap::new();
 
-        let res = enrich_host(ip, false, Some("printer"), &arp, false);
+        let res = enrich_host(ip, None, false);
         assert!(res.open_ports.is_empty(), "{:?}", res.open_ports);
-        // The label is never reported as a discovered hostname.
-        assert_ne!(res.hostname.as_deref(), Some("printer"));
 
         if let Some((port, _l)) = &listener {
-            let scanned = enrich_host(ip, false, None, &arp, true);
+            let scanned = enrich_host(ip, None, true);
             assert!(scanned.open_ports.contains(port), "{:?}", scanned.open_ports);
         }
     }

@@ -7,6 +7,8 @@ mod export;
 mod filter;
 mod model;
 mod oui;
+#[rustfmt::skip]
+mod oui_data;
 mod ui;
 
 use crate::config::{load_or_create_config, resolve_config_storage};
@@ -124,8 +126,12 @@ fn main() -> eframe::Result<()> {
 
 fn run_headless_self_test() -> eframe::Result<()> {
     let mode = engine::probe::icmp_mode_label();
+    // Reverse DNS runs first, before anything else opens a socket, so on Windows it exercises
+    // Sling's own Winsock initialisation rather than std's.
+    let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let rdns = engine::probe::system_reverse_dns(loopback);
     let (rtt, method) = engine::probe::hybrid_probe(
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        loopback,
         Duration::from_millis(300),
         &[80, 443, 22],
         Duration::from_millis(150),
@@ -133,17 +139,19 @@ fn run_headless_self_test() -> eframe::Result<()> {
     let lan = config::detect_primary_lan_ipv4();
     let cfg = config::build_starter_config();
     let compiled = cidr::compile_profile(&cfg.profiles[0], false);
-    println!(
-        "{{\"tool\":\"sling\",\"version\":\"{}\",\"os\":\"{}\",\"icmp_mode\":\"{}\",\"loopback_rtt_ms\":{:?},\"loopback_method\":\"{}\",\"detected_lan\":\"{:?}\",\"starter_targets\":{},\"starter_wafers\":{}}}",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        mode,
-        rtt,
-        method.badge(),
-        lan,
-        compiled.targets.len(),
-        compiled.wafers.len()
-    );
+    let report = serde_json::json!({
+        "tool": "sling",
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "icmp_mode": mode,
+        "loopback_rtt_ms": rtt,
+        "loopback_method": method.badge(),
+        "loopback_rdns": rdns,
+        "detected_lan": lan.map(|ip| ip.to_string()),
+        "starter_targets": compiled.targets.len(),
+        "starter_wafers": compiled.wafers.len(),
+    });
+    println!("{}", report);
     if rtt.is_none() {
         eprintln!("Self-test failed: loopback probe returned None");
         std::process::exit(1);
