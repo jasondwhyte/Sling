@@ -312,6 +312,9 @@ pub struct HostTelemetry {
     pub enriching: bool,
     /// When the last enrichment result was applied; drives periodic re-enrichment.
     pub enriched_at: Option<Instant>,
+    /// Bumped when the address is found to belong to a different device (its MAC changed);
+    /// an enrichment started before that is stale and is discarded.
+    pub identity_epoch: u32,
     pub hostname: Option<String>,
     pub mac: Option<String>,
     pub vendor: Option<String>,
@@ -351,6 +354,7 @@ impl HostTelemetry {
             enriched: false,
             enriching: false,
             enriched_at: None,
+            identity_epoch: 0,
             // Only discovered names (mDNS, NetBIOS, reverse DNS) belong here; the user's
             // label stays in `input_label` so it is never mistaken for a discovered name.
             hostname: None,

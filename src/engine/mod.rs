@@ -316,6 +316,8 @@ type EnrichQueue = WorkQueue<VecDeque<EnrichJob>>;
 struct EnrichJob {
     generation: u64,
     ip: IpAddr,
+    /// The host's `identity_epoch` when the job was queued.
+    epoch: u32,
 }
 
 struct ProbeOutcome {
@@ -625,16 +627,28 @@ fn apply_outcome(
         return Some(EnrichJob {
             generation: outcome.generation,
             ip: host.ip,
+            epoch: host.identity_epoch,
         });
     }
     None
 }
 
-/// Applies a finished enrichment to its host.
-fn apply_enrichment(res: enrich::EnrichmentResult, hosts: &mut HashMap<IpAddr, HostTelemetry>, now: Instant) {
+/// Applies a finished enrichment to its host. `epoch` is the host's `identity_epoch` when the
+/// job was queued: if another device has taken the address since, the result describes the
+/// old device and is dropped (the host stays un-enriched, so its next reply queues a fresh job).
+fn apply_enrichment(
+    res: enrich::EnrichmentResult,
+    epoch: u32,
+    hosts: &mut HashMap<IpAddr, HostTelemetry>,
+    now: Instant,
+) {
     let Some(host) = hosts.get_mut(&res.ip) else {
         return;
     };
+    if epoch != host.identity_epoch {
+        host.enriching = false;
+        return;
+    }
     // Keep a previously discovered name when this round's lookups came back empty (mDNS and
     // NetBIOS are best-effort and often miss a reply), unless the address now belongs to a
     // different device: the old name is not this device's.
@@ -680,6 +694,7 @@ fn apply_arp(arp: &HashMap<Ipv4Addr, String>, hosts: &mut HashMap<IpAddr, HostTe
             host.hostname = None;
             host.open_ports.clear();
             host.enriched = false;
+            host.identity_epoch = host.identity_epoch.wrapping_add(1);
             host.refresh_device_kind();
         } else if host.enriched {
             host.refresh_device_kind();
@@ -798,7 +813,7 @@ fn run_coordinator(
     // Workers report when they begin a live/turbo probe so the in-flight expiry clock runs from
     // the start of the probe, not from when it was queued.
     let (started_tx, started_rx) = mpsc::channel::<(IpAddr, u64, Instant)>();
-    let (enrich_tx, enrich_rx) = mpsc::channel::<(u64, enrich::EnrichmentResult)>();
+    let (enrich_tx, enrich_rx) = mpsc::channel::<(u64, u32, enrich::EnrichmentResult)>();
     let arp_cache = Arc::new(RwLock::new(read_arp_table()));
 
     // Spawn 64 lightweight probe workers for blazing parallel sweeps + continuous pings
@@ -856,7 +871,7 @@ fn run_coordinator(
                         IpAddr::V6(_) => None,
                     };
                     let res = enrich_host(job.ip, mac, scan.load(Ordering::Relaxed));
-                    let _ = etx.send((job.generation, res));
+                    let _ = etx.send((job.generation, job.epoch, res));
                 }
             })
         {
@@ -963,9 +978,9 @@ fn run_coordinator(
         }
 
         let mut batched_enrich = Vec::new();
-        while let Ok((g, e)) = enrich_rx.try_recv() {
+        while let Ok((g, epoch, e)) = enrich_rx.try_recv() {
             if g == current_gen {
-                batched_enrich.push(e);
+                batched_enrich.push((epoch, e));
             }
         }
 
@@ -989,8 +1004,8 @@ fn run_coordinator(
                 phase_b_list = sweep.advance(!paused && settings.tcp_sweep_fallback);
 
                 let enriched_now = Instant::now();
-                for res in batched_enrich {
-                    apply_enrichment(res, &mut snap.hosts, enriched_now);
+                for (epoch, res) in batched_enrich {
+                    apply_enrichment(res, epoch, &mut snap.hosts, enriched_now);
                 }
 
                 recompute_aggregates(&mut snap);
@@ -1620,6 +1635,7 @@ mod tests {
                 vendor: None,
                 open_ports: vec![22],
             },
+            0,
             &mut hosts,
             now,
         );
@@ -1646,6 +1662,7 @@ mod tests {
                 vendor: None,
                 open_ports: vec![],
             },
+            0,
             &mut hosts,
             now,
         );
@@ -1673,6 +1690,7 @@ mod tests {
                 vendor: Some("VMware".into()),
                 open_ports: vec![],
             },
+            0,
             &mut hosts,
             Instant::now(),
         );
@@ -1680,6 +1698,55 @@ mod tests {
         assert_eq!(h.hostname, None);
         assert_eq!(h.vendor.as_deref(), Some("VMware"));
         assert_ne!(h.device_kind, crate::model::DeviceKind::Nas);
+    }
+
+    #[test]
+    fn enrichment_started_before_a_device_swap_is_discarded() {
+        let a = ip(26);
+        let mut hosts = HashMap::new();
+        let mut h = seen_host(a);
+        h.mac = Some("00:11:32:AA:BB:CC".into());
+        h.vendor = Some("Synology".into());
+        h.hostname = Some("nas-01".into());
+        hosts.insert(a, h);
+
+        // A lookup for the NAS is queued...
+        let mut sweep = SweepTracker::new();
+        let mut live = LiveScheduler::new(Duration::from_millis(1000));
+        hosts.get_mut(&a).unwrap().enriched = false;
+        hosts.get_mut(&a).unwrap().enriching = false;
+        let job = apply_outcome(&outcome(JobKind::LivePulse, a, 0, 0, Some(1.0)), &mut sweep, &mut live, &mut hosts)
+            .expect("enrichment queued");
+
+        // ...then ARP shows another device on the address before the result comes back.
+        let mut arp = HashMap::new();
+        arp.insert(Ipv4Addr::new(10, 0, 0, 26), "00:0C:29:00:00:01".to_string());
+        apply_arp(&arp, &mut hosts);
+
+        apply_enrichment(
+            enrich::EnrichmentResult {
+                ip: a,
+                hostname: Some("nas-01".into()),
+                mac: Some("00:11:32:AA:BB:CC".into()),
+                vendor: Some("Synology".into()),
+                open_ports: vec![445, 5000],
+            },
+            job.epoch,
+            &mut hosts,
+            Instant::now(),
+        );
+        let h = &hosts[&a];
+        assert_eq!(h.mac.as_deref(), Some("00:0C:29:00:00:01"));
+        assert_eq!(h.vendor.as_deref(), Some("VMware"));
+        assert_eq!(h.hostname, None);
+        assert!(h.open_ports.is_empty());
+        assert!(!h.enriched && !h.enriching);
+
+        // The new device is enriched on its next reply, with the new epoch.
+        let next = apply_outcome(&outcome(JobKind::LivePulse, a, 0, 0, Some(1.0)), &mut sweep, &mut live, &mut hosts)
+            .expect("re-enrichment queued");
+        assert_eq!(next.epoch, hosts[&a].identity_epoch);
+        assert_ne!(next.epoch, job.epoch);
     }
 
     /// End-to-end check of the real engine against loopback: hosts come up, settings reach the
