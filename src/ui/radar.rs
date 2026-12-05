@@ -25,6 +25,7 @@ pub fn log_rtt_radius(rtt_ms: f32) -> f32 {
     0.11 + t * 0.83
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_orbital_radar(
     ui: &mut egui::Ui,
     snap: &EngineSnapshot,
@@ -96,6 +97,7 @@ pub fn render_orbital_radar(
     // On a small radar adjacent ring labels collide; skip a label that would overlap the
     // previous one (the ring itself is still drawn).
     let mut last_label_r: Option<f32> = None;
+    let mut ring_label_rects: Vec<Rect> = Vec::new();
     for &(ms, label) in rings {
         let r = log_rtt_radius(ms) * max_r;
         painter.circle_stroke(center, r, Stroke::new(1.0_f32, p.graticule));
@@ -104,13 +106,13 @@ pub fn render_orbital_radar(
         }
         last_label_r = Some(r);
         let lbl_pos = Pos2::new(center.x + 5.0, center.y - r + 2.0);
-        painter.text(
+        ring_label_rects.push(painter.text(
             lbl_pos,
             Align2::LEFT_TOP,
             label,
             mono(9.5),
             with_alpha(p.text_muted, 185),
-        );
+        ));
     }
 
     // Outer timeout perimeter bezel
@@ -156,6 +158,7 @@ pub fn render_orbital_radar(
         let x = clamp_span(lrect.left(), lrect.width(), rect.left() + SECTOR_LABEL_PAD, rect.right() - SECTOR_LABEL_PAD);
         let y = clamp_span(lrect.top(), lrect.height(), rect.top() + 2.0, rect.bottom() - 2.0);
         lrect = lrect.translate(Vec2::new(x - lrect.left(), y - lrect.top()));
+        ring_label_rects.push(lrect);
         painter.galley(lrect.min, galley, gcol);
     }
 
@@ -197,6 +200,12 @@ pub fn render_orbital_radar(
 
     // Collect renderable hosts (ever_seen OR explicit endpoints)
     let mut nodes: Vec<(&HostTelemetry, Pos2, f32, bool)> = Vec::new();
+    let mut label_reqs: Vec<(LabelRequest, std::sync::Arc<egui::Galley>, Color32)> = Vec::new();
+    let endpoint_count = snap
+        .hosts
+        .values()
+        .filter(|h| h.is_explicit_endpoint)
+        .count();
     for ip in &snap.host_order {
         let Some(host) = snap.hosts.get(ip) else {
             continue;
@@ -304,11 +313,16 @@ pub fn render_orbital_radar(
             painter.circle_stroke(*pos, base_radius + 3.0, Stroke::new(1.1_f32, with_alpha(p.amber, 210)));
         }
 
-        // Crisp inline label for pinned, selected, or sparse explicit endpoints
+        // Inline label for pinned, selected, hovered, or (when there are not too many and the
+        // dish is big enough) explicit endpoints; placed after all nodes are drawn so labels
+        // can avoid each other.
         let show_label = is_selected
             || is_hovered
             || is_pinned
-            || (host.is_explicit_endpoint && nodes.len() <= 24 && (*matches || !filter_active));
+            || (host.is_explicit_endpoint
+                && endpoint_count <= 24
+                && max_r >= ENDPOINT_LABEL_MIN_R
+                && (*matches || !filter_active));
         if show_label {
             let name = host.display_name(ann);
             let short = if !name.is_empty() {
@@ -317,18 +331,64 @@ pub fn render_orbital_radar(
                 host.ip.to_string()
             };
             let lbl = format!("{} {}", short, format_rtt(host.last_rtt_ms));
-            painter.text(
-                Pos2::new(pos.x + base_radius + 5.0, pos.y - 5.0),
-                Align2::LEFT_CENTER,
-                lbl,
-                mono(10.0),
-                if is_selected || is_hovered {
-                    p.text_primary
-                } else {
-                    p.text_secondary
+            let color = if is_selected || is_hovered {
+                p.text_primary
+            } else {
+                p.text_secondary
+            };
+            let galley = painter.layout_no_wrap(lbl, mono(10.0), color);
+            let priority = if is_selected || is_hovered {
+                2
+            } else if is_pinned {
+                1
+            } else {
+                0
+            };
+            label_reqs.push((
+                LabelRequest {
+                    anchor: *pos,
+                    gap: base_radius + 5.0,
+                    size: galley.size(),
+                    priority,
                 },
+                galley,
+                color,
+            ));
+        }
+    }
+
+    // Place labels without overlapping each other or other nodes; a displaced label gets a
+    // thin leader line back to its node, and one that fits nowhere is left out (hover it).
+    let obstacles: Vec<Rect> = nodes
+        .iter()
+        .map(|(_, pos, _, _)| Rect::from_center_size(*pos, Vec2::splat(NODE_CLEARANCE)))
+        .chain(ring_label_rects.iter().map(|r| r.expand(2.0)))
+        .collect();
+    let reqs: Vec<LabelRequest> = label_reqs.iter().map(|(r, _, _)| *r).collect();
+    let placed = place_labels(&reqs, &obstacles, rect.shrink(4.0));
+    for ((req, galley, color), slot) in label_reqs.into_iter().zip(placed) {
+        let Some(lrect) = slot else {
+            continue;
+        };
+        let natural_y = req.anchor.y - req.size.y * 0.5;
+        if (lrect.top() - natural_y).abs() > 0.5 {
+            let edge_x = if lrect.left() > req.anchor.x {
+                lrect.left() - 1.0
+            } else {
+                lrect.right() + 1.0
+            };
+            painter.line_segment(
+                [req.anchor, Pos2::new(edge_x, lrect.center().y)],
+                Stroke::new(0.8_f32, with_alpha(color, 90)),
             );
         }
+        // A soft plate keeps the text readable where it crosses rings, sector lines or glow.
+        painter.rect_filled(
+            lrect.expand2(Vec2::new(2.0, 0.5)),
+            2.0,
+            with_alpha(p.bg_canvas, 170),
+        );
+        painter.galley(lrect.min, galley, color);
     }
 
     // Handle clicks
@@ -453,6 +513,80 @@ fn paint_hover_hud(
     }
 }
 
+/// A node label waiting to be placed.
+#[derive(Debug, Clone, Copy)]
+struct LabelRequest {
+    /// Centre of the node the label belongs to.
+    anchor: Pos2,
+    /// Horizontal gap between the node centre and the label.
+    gap: f32,
+    size: Vec2,
+    /// Higher goes first; 2 (selected / hovered) is always drawn, even if it must overlap.
+    priority: u8,
+}
+
+/// Picks a spot for every label: beside its node on the right, else shifted up or down by
+/// whole label heights, else the same on the left. A spot must stay inside `bounds` and must
+/// not cover an already placed label or another node (`obstacles` are node rects; a label
+/// may cover its own node's rect). Labels that fit nowhere get `None`, except priority 2.
+fn place_labels(reqs: &[LabelRequest], obstacles: &[Rect], bounds: Rect) -> Vec<Option<Rect>> {
+    let mut order: Vec<usize> = (0..reqs.len()).collect();
+    order.sort_by(|&a, &b| {
+        reqs[b]
+            .priority
+            .cmp(&reqs[a].priority)
+            .then(reqs[a].anchor.y.total_cmp(&reqs[b].anchor.y))
+    });
+    let mut placed: Vec<Rect> = Vec::new();
+    let mut out = vec![None; reqs.len()];
+    for i in order {
+        let r = reqs[i];
+        let step = r.size.y + 1.0;
+        let own = Rect::from_center_size(r.anchor, Vec2::splat(NODE_CLEARANCE));
+        let candidate = |side: f32, k: i32| {
+            let x = if side > 0.0 {
+                r.anchor.x + r.gap
+            } else {
+                r.anchor.x - r.gap - r.size.x
+            };
+            Rect::from_min_size(
+                Pos2::new(x, r.anchor.y - r.size.y * 0.5 + k as f32 * step),
+                r.size,
+            )
+        };
+        let fits = |c: &Rect| {
+            bounds.contains_rect(*c)
+                && !placed.iter().any(|p| p.shrink(0.5).intersects(*c))
+                && !obstacles
+                    .iter()
+                    .any(|o| *o != own && o.shrink(1.0).intersects(*c))
+        };
+        let mut found = None;
+        'search: for side in [1.0f32, -1.0] {
+            for k in [0, -1, 1, -2, 2, -3, 3] {
+                let c = candidate(side, k);
+                if fits(&c) {
+                    found = Some(c);
+                    break 'search;
+                }
+            }
+        }
+        if found.is_none() && r.priority >= 2 {
+            found = Some(candidate(1.0, 0));
+        }
+        if let Some(c) = found {
+            placed.push(c);
+        }
+        out[i] = found;
+    }
+    out
+}
+
+/// Below this radar radius endpoint labels would cover most of the dish, so only selected,
+/// hovered and pinned nodes are labelled.
+const ENDPOINT_LABEL_MIN_R: f32 = 80.0;
+/// Side of the square around a node that labels keep clear of: the dot plus most of its glow.
+const NODE_CLEARANCE: f32 = 14.0;
 /// Minimum radial distance between two drawn ring labels (mono 9.5 is ~12 px tall).
 const RING_LABEL_MIN_GAP: f32 = 13.0;
 /// Gap between the bezel and a sector label.
@@ -572,5 +706,51 @@ mod tests {
         assert_eq!(o.y, 108.0);
         let zero = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(0.0, 0.0));
         let _ = hud_origin(zero, Pos2::new(0.0, 0.0), 228.0, 96.0);
+    }
+
+    fn req(x: f32, y: f32, priority: u8) -> LabelRequest {
+        LabelRequest {
+            anchor: Pos2::new(x, y),
+            gap: 8.0,
+            size: Vec2::new(90.0, 12.0),
+            priority,
+        }
+    }
+
+    #[test]
+    fn labels_never_overlap_each_other() {
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 600.0));
+        // Six endpoints at nearly the same latency and angle: the case from the screenshot.
+        let reqs: Vec<LabelRequest> = (0..6)
+            .map(|i| req(200.0 + i as f32 * 3.0, 300.0 + i as f32 * 4.0, 0))
+            .collect();
+        let placed = place_labels(&reqs, &[], bounds);
+        let rects: Vec<Rect> = placed.iter().flatten().copied().collect();
+        assert_eq!(rects.len(), 6, "there is room for all of them");
+        for (i, a) in rects.iter().enumerate() {
+            assert!(bounds.contains_rect(*a));
+            for b in &rects[i + 1..] {
+                assert!(!a.shrink(0.5).intersects(*b), "{:?} overlaps {:?}", a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn labels_avoid_other_nodes_and_drop_when_crowded() {
+        // Room for exactly one label row on the right and none on the left.
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 14.0));
+        let reqs = vec![req(50.0, 7.0, 0), req(52.0, 7.0, 0), req(54.0, 7.0, 2)];
+        let placed = place_labels(&reqs, &[], bounds);
+        assert!(placed[2].is_some(), "the selected label is always drawn");
+        assert_eq!(
+            placed.iter().filter(|p| p.is_some()).count(),
+            1,
+            "the others do not fit"
+        );
+
+        let node = Rect::from_center_size(Pos2::new(120.0, 20.0), Vec2::splat(NODE_CLEARANCE));
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0));
+        let placed = place_labels(&[req(50.0, 20.0, 0)], &[node], wide);
+        assert!(!placed[0].unwrap().intersects(node.shrink(1.0)));
     }
 }

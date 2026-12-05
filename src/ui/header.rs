@@ -10,6 +10,7 @@ pub enum HeaderAction {
     TogglePause,
     SetLens(LensMode),
     ToggleTheme,
+    OpenSettings,
     ExportJsonFile,
     ExportCsvFile,
     CopyJson,
@@ -40,16 +41,19 @@ pub fn render_top_header(
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                let layout = HeaderLayout::for_width(ui.available_width());
 
-                // 1. Sling Logo Mark + Wordmark
+                // 1. Sling Logo Mark + Wordmark (the wordmark gives way on narrow windows)
                 let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                 paint_sling_mark(ui.painter(), mark_rect.center(), 9.0, p, pulse_phase);
-                ui.label(
-                    egui::RichText::new("SLING")
-                        .font(mono(14.0))
-                        .strong()
-                        .color(p.text_primary),
-                );
+                if layout.wordmark {
+                    ui.label(
+                        egui::RichText::new("SLING")
+                            .font(mono(14.0))
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                }
 
                 vertical_divider(ui, p);
 
@@ -61,28 +65,32 @@ pub fn render_top_header(
                     .map(|pr| pr.name.as_str())
                     .unwrap_or("Profile");
 
-                egui::ComboBox::from_id_salt("sling_profile_combo")
-                    .selected_text(egui::RichText::new(active_name).font(sans(12.0)).color(p.text_primary))
-                    .width(142.0)
-                    .show_ui(ui, |ui| {
-                        for prof in &cfg.profiles {
-                            let selected = prof.id == cfg.active_profile_id;
-                            if ui
-                                .selectable_label(
-                                    selected,
-                                    egui::RichText::new(&prof.name).font(sans(12.0)),
-                                )
-                                .clicked()
-                                && !selected
-                            {
-                                action = HeaderAction::SelectProfile(prof.id.clone());
+                // ComboBox truncates against the available width, so give it exactly its slot.
+                ui.allocate_ui(Vec2::new(layout.combo_w, 28.0), |ui| {
+                    egui::ComboBox::from_id_salt("sling_profile_combo")
+                        .selected_text(egui::RichText::new(active_name).font(sans(12.0)).color(p.text_primary))
+                        .width(layout.combo_w)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for prof in &cfg.profiles {
+                                let selected = prof.id == cfg.active_profile_id;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        egui::RichText::new(&prof.name).font(sans(12.0)),
+                                    )
+                                    .clicked()
+                                    && !selected
+                                {
+                                    action = HeaderAction::SelectProfile(prof.id.clone());
+                                }
                             }
-                        }
-                        ui.separator();
-                        if ui.button("+ Manage Profiles & CIDRs…").clicked() {
-                            action = HeaderAction::OpenProfileModal;
-                        }
-                    });
+                            ui.separator();
+                            if ui.button("+ Manage Profiles & CIDRs…").clicked() {
+                                action = HeaderAction::OpenProfileModal;
+                            }
+                        });
+                });
 
                 if ui
                     .add(
@@ -94,6 +102,21 @@ pub fn render_top_header(
                     .clicked()
                 {
                     action = HeaderAction::OpenProfileModal;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("⚙")
+                                .font(sans(13.0))
+                                .color(p.text_secondary),
+                        )
+                        .fill(p.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, p.border)),
+                    )
+                    .on_hover_text("Settings: probing and timing")
+                    .clicked()
+                {
+                    action = HeaderAction::OpenSettings;
                 }
 
                 // 3. Ctrl+K Smart Filter Bar: takes whatever the right-hand controls leave free
@@ -114,7 +137,7 @@ pub fn render_top_header(
                     [filter_w, 27.0],
                     egui::TextEdit::singleline(filter_text)
                         .id(te_id)
-                        .hint_text("Ctrl+K  Filter IP, host, <10ms, port:22, loss…")
+                        .hint_text(filter_hint(filter_w))
                         .font(mono(11.0))
                         .vertical_align(egui::Align::Center),
                 );
@@ -185,92 +208,108 @@ pub fn render_top_header(
                         },
                     );
 
-                    // Live / Pause button
-                    let pause_col = if snap.paused { p.amber } else { p.emerald };
-                    let pause_txt = if snap.paused { "Paused" } else { "Live" };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(format!("● {}", pause_txt))
-                                    .font(mono(10.5))
-                                    .color(pause_col),
+                        // Live / Pause button
+                        let pause_col = if snap.paused { p.amber } else { p.emerald };
+                        let pause_txt = if snap.paused { "Paused" } else { "Live" };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("● {}", pause_txt))
+                                        .font(mono(10.5))
+                                        .color(pause_col),
+                                )
+                                .fill(with_alpha(pause_col, if p.dark { 24 } else { 20 }))
+                                .stroke(Stroke::new(1.0_f32, with_alpha(pause_col, 95))),
                             )
-                            .fill(with_alpha(pause_col, if p.dark { 24 } else { 20 }))
-                            .stroke(Stroke::new(1.0_f32, with_alpha(pause_col, 95))),
-                        )
-                        .on_hover_text("Pause / Resume Smart Pulse (Space)")
-                        .clicked()
-                    {
-                        action = HeaderAction::TogglePause;
-                    }
+                            .on_hover_text("Pause / Resume Smart Pulse (Space)")
+                            .clicked()
+                        {
+                            action = HeaderAction::TogglePause;
+                        }
 
-                    // Sweep Now button with live progress indicator
-                    let sweep_txt = if snap.sweep_in_progress {
-                        format!("Sweep {:2.0}%", snap.sweep_progress * 100.0)
-                    } else {
-                        "Sweep".to_string()
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(sweep_txt)
-                                    .font(mono(10.5))
-                                    .color(if snap.sweep_in_progress { p.cyan } else { p.text_primary }),
+                        // Sweep Now button with live progress indicator
+                        let sweep_txt = if snap.sweep_in_progress {
+                            format!("Sweep {:2.0}%", snap.sweep_progress * 100.0)
+                        } else {
+                            "Sweep".to_string()
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(sweep_txt).font(mono(10.5)).color(
+                                        if snap.sweep_in_progress {
+                                            p.cyan
+                                        } else {
+                                            p.text_primary
+                                        },
+                                    ),
+                                )
+                                .fill(p.bg_elevated)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if snap.sweep_in_progress {
+                                        p.cyan
+                                    } else {
+                                        p.border_strong
+                                    },
+                                )),
                             )
-                            .fill(p.bg_elevated)
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if snap.sweep_in_progress { p.cyan } else { p.border_strong },
-                            )),
-                        )
-                        .on_hover_text("Trigger full CIDR discovery sweep (S)")
-                        .clicked()
-                    {
-                        action = HeaderAction::TriggerSweep;
-                    }
+                            .on_hover_text("Trigger full CIDR discovery sweep (S)")
+                            .clicked()
+                        {
+                            action = HeaderAction::TriggerSweep;
+                        }
 
                     vertical_divider(ui, p);
 
-                    // Segmented Lens Switcher (rendered right-to-left so order reads Split | Radar | Wafers | Table)
-                    egui::Frame::new()
-                        .fill(p.bg_canvas)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(egui::Margin::same(2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                for (mode, label, hint) in [
-                                    (LensMode::Table, "Table", "Table Lens (4)"),
-                                    (LensMode::Wafers, "Wafers", "16x16 Subnet Wafers (3)"),
-                                    (LensMode::Radar, "Radar", "Orbital Latency Radar (2)"),
-                                    (LensMode::Split, "Split", "Split Radar + Wafers (1)"),
-                                ] {
-                                    let active = cfg.lens == mode;
-                                    let btn = ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(label)
-                                                    .font(sans(11.0))
-                                                    .color(if active { p.text_primary } else { p.text_secondary }),
+                        // Segmented Lens Switcher (rendered right-to-left so order reads Split | Radar | Wafers | Table)
+                        egui::Frame::new()
+                            .fill(p.bg_canvas)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(egui::Margin::same(2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (mode, label, hint) in [
+                                        (LensMode::Table, "Table", "Table Lens (4)"),
+                                        (LensMode::Wafers, "Wafers", "16x16 Subnet Wafers (3)"),
+                                        (LensMode::Radar, "Radar", "Orbital Latency Radar (2)"),
+                                        (LensMode::Split, "Split", "Split Radar + Wafers (1)"),
+                                    ] {
+                                        let active = cfg.lens == mode;
+                                        let btn = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(label)
+                                                        .font(sans(11.0))
+                                                        .color(if active {
+                                                            p.text_primary
+                                                        } else {
+                                                            p.text_secondary
+                                                        }),
+                                                )
+                                                .fill(if active {
+                                                    p.bg_elevated
+                                                } else {
+                                                    egui::Color32::TRANSPARENT
+                                                })
+                                                .stroke(if active {
+                                                    Stroke::new(1.0_f32, p.border_strong)
+                                                } else {
+                                                    Stroke::NONE
+                                                })
+                                                .corner_radius(CornerRadius::same(5)),
                                             )
-                                            .fill(if active { p.bg_elevated } else { egui::Color32::TRANSPARENT })
-                                            .stroke(if active {
-                                                Stroke::new(1.0_f32, p.border_strong)
-                                            } else {
-                                                Stroke::NONE
-                                            })
-                                            .corner_radius(CornerRadius::same(5)),
-                                        )
-                                        .on_hover_text(hint);
-                                    if btn.clicked() && !active {
-                                        action = HeaderAction::SetLens(mode);
+                                            .on_hover_text(hint);
+                                        if btn.clicked() && !active {
+                                            action = HeaderAction::SetLens(mode);
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
-                    ui.min_rect().width()
-                });
+                        ui.min_rect().width()
+                    });
                 ui.data_mut(|d| d.insert_temp(right_w_id, right.inner));
             });
         });
@@ -278,8 +317,46 @@ pub fn render_top_header(
     action
 }
 
+/// Responsive choices for the header's left-hand block at a given header width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeaderLayout {
+    /// Show the "SLING" wordmark next to the logo.
+    wordmark: bool,
+    /// Fixed width of the profile picker; long names are cut with "…" instead of growing it.
+    combo_w: f32,
+}
+
+impl HeaderLayout {
+    fn for_width(w: f32) -> Self {
+        Self {
+            wordmark: w >= 1000.0,
+            combo_w: if w >= 1300.0 {
+                220.0
+            } else if w >= 900.0 {
+                160.0
+            } else {
+                116.0
+            },
+        }
+    }
+}
+
+/// Placeholder for a filter box `w` px wide: as much of the full hint as fits, cut at a
+/// whole phrase rather than mid-word.
+fn filter_hint(w: f32) -> &'static str {
+    if w >= 330.0 {
+        "Ctrl+K  Filter IP, host, <10ms, port:22, loss…"
+    } else if w >= 220.0 {
+        "Ctrl+K  Filter IP, host, <10ms…"
+    } else if w >= 110.0 {
+        "Ctrl+K  Filter…"
+    } else {
+        "Filter…"
+    }
+}
+
 /// Widest the filter box gets.
-const FILTER_MAX_W: f32 = 310.0;
+const FILTER_MAX_W: f32 = 900.0;
 /// Narrowest the filter box gets; below this it would be unusable.
 const FILTER_MIN_W: f32 = 36.0;
 /// First-frame guesses for the measured widths of the right-hand controls and of the
@@ -373,7 +450,8 @@ mod tests {
 
     #[test]
     fn filter_box_takes_free_space_up_to_max() {
-        assert_eq!(filter_box_width(1000.0, 430.0, 0.0, 10.0), FILTER_MAX_W);
+        assert_eq!(filter_box_width(2000.0, 430.0, 0.0, 10.0), FILTER_MAX_W);
+        assert_eq!(filter_box_width(1000.0, 430.0, 0.0, 10.0), 560.0);
         assert_eq!(filter_box_width(600.0, 430.0, 0.0, 10.0), 160.0);
         assert_eq!(filter_box_width(600.0, 430.0, 48.0, 10.0), 112.0);
     }
@@ -387,5 +465,25 @@ mod tests {
                 assert!(w + 430.0 + 48.0 + 10.0 <= avail);
             }
         }
+    }
+
+    #[test]
+    fn header_left_block_shrinks_on_narrow_windows() {
+        let narrow = HeaderLayout::for_width(812.0);
+        assert!(!narrow.wordmark);
+        assert!(narrow.combo_w < 140.0);
+        let wide = HeaderLayout::for_width(1892.0);
+        assert!(wide.wordmark);
+        assert!(wide.combo_w > narrow.combo_w);
+    }
+
+    #[test]
+    fn filter_hint_gets_shorter_with_the_box() {
+        let widths = [60.0, 150.0, 250.0, 400.0];
+        let lens: Vec<usize> = widths
+            .iter()
+            .map(|&w| filter_hint(w).chars().count())
+            .collect();
+        assert!(lens.windows(2).all(|w| w[0] < w[1]), "{:?}", lens);
     }
 }

@@ -1640,4 +1640,76 @@ mod tests {
         assert_eq!(h.device_kind, crate::model::DeviceKind::Nas);
         assert_eq!(h.enriched_at, Some(now));
     }
+
+    /// End-to-end check of the real engine against loopback: hosts come up, settings reach the
+    /// snapshot, pause stops probing, and a new profile replaces the targets. Live probes fall
+    /// back to TCP (a refused connection counts as up), so this also passes where ICMP sockets
+    /// are not allowed.
+    #[test]
+    fn engine_probes_loopback_and_follows_commands() {
+        use crate::cidr::compile_profile;
+        use crate::model::{NetworkGroup, Profile};
+
+        fn profile(id: &str, targets: &[&str]) -> Profile {
+            Profile {
+                id: id.to_string(),
+                name: id.to_string(),
+                description: String::new(),
+                groups: vec![NetworkGroup {
+                    id: format!("{id}-g"),
+                    name: "Loopback".to_string(),
+                    accent: GroupAccent::default(),
+                    enabled: true,
+                    targets: targets.iter().map(|t| t.to_string()).collect(),
+                }],
+            }
+        }
+        fn wait_for(engine: &EngineHandle, what: &str, cond: impl Fn(&EngineSnapshot) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if cond(&engine.snapshot.read().unwrap()) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            panic!("timed out waiting for: {what}");
+        }
+        let sent = |engine: &EngineHandle, ip: IpAddr| engine.snapshot.read().unwrap().hosts[&ip].sent_count;
+
+        let one = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let two = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let settings = EngineSettings {
+            live_interval_ms: 250,
+            background_sweep_secs: 0,
+            service_scan: false,
+            tcp_sweep_fallback: false,
+        };
+        let engine = EngineHandle::spawn(compile_profile(&profile("first", &["127.0.0.1 # lo"]), false), settings);
+
+        wait_for(&engine, "127.0.0.1 up", |s| s.hosts[&one].status.is_reachable());
+
+        engine.send(EngineCommand::UpdateSettings(EngineSettings { service_scan: true, ..settings }));
+        wait_for(&engine, "service scan on in the snapshot", |s| s.service_scan);
+
+        engine.send(EngineCommand::SetPaused(true));
+        wait_for(&engine, "paused", |s| s.paused);
+        // Let a probe that was already running finish, then nothing new may be sent.
+        thread::sleep(Duration::from_millis(1500));
+        let before = sent(&engine, one);
+        thread::sleep(Duration::from_millis(1200));
+        assert_eq!(sent(&engine, one), before, "probes kept going while paused");
+
+        engine.send(EngineCommand::SetPaused(false));
+        wait_for(&engine, "probing resumed", |s| s.hosts[&one].sent_count > before);
+
+        engine.send(EngineCommand::LoadProfile(compile_profile(
+            &profile("second", &["127.0.0.2 # two"]),
+            false,
+        )));
+        wait_for(&engine, "second profile loaded", |s| {
+            s.profile_id == "second" && s.hosts.contains_key(&two) && !s.hosts.contains_key(&one)
+        });
+        wait_for(&engine, "127.0.0.2 up", |s| s.hosts[&two].status.is_reachable());
+        engine.shutdown();
+    }
 }

@@ -30,6 +30,7 @@
 | `S` | Trigger full CIDR discovery sweep |
 | `Space` | Pause / Resume live Smart Pulse |
 | `T` | Toggle Obsidian / Daylight theme |
+| `Ctrl+,` | Settings (service port checks, TCP sweep fallback, ping interval, background sweep) |
 | `Esc` | Close modal, clear filter, or close Host Inspector |
 
 ## Build From Source

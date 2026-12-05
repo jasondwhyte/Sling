@@ -10,7 +10,10 @@ on:
 jobs:
   build-linux:
     name: Linux x86_64 (Debian/Arch Wayland)
-    runs-on: [self-hosted, Linux, X64]
+    # Org runner pool (runner group linux-pool).
+    runs-on:
+      group: linux-pool
+      labels: [self-hosted, Linux, X64]
     steps:
       - uses: actions/checkout@v4
 
@@ -47,7 +50,10 @@ jobs:
 
   build-windows:
     name: Windows x86_64
-    runs-on: [self-hosted, Windows, X64]
+    # Org runner pool (runner group windows-pool).
+    runs-on:
+      group: windows-pool
+      labels: [self-hosted, Windows, X64]
     steps:
       - uses: actions/checkout@v4
 

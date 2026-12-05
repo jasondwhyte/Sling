@@ -202,6 +202,36 @@ pub fn format_rtt(rtt: Option<f32>) -> String {
     }
 }
 
+/// Lays `text` out on a single line, cut with "…" so it is at most `max_w` points wide.
+pub fn elided_galley(
+    painter: &Painter,
+    text: impl Into<String>,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(text.into(), egui::TextFormat::simple(font, color));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(1.0));
+    painter.layout_job(job)
+}
+
+/// Paints `text` anchored at `pos` like `Painter::text`, but never wider than `max_w`
+/// (cut with "…"). Returns the painted rect.
+pub fn paint_elided(
+    painter: &Painter,
+    pos: Pos2,
+    align: egui::Align2,
+    text: impl Into<String>,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> Rect {
+    let galley = elided_galley(painter, text, font, color, max_w);
+    let rect = align.anchor_size(pos, galley.size());
+    painter.galley(rect.min, galley, color);
+    rect
+}
+
 /// Subtle multi-pass bioluminescent glow for Obsidian mode or crisp focus halo for Daylight.
 pub fn paint_glow_dot(painter: &Painter, center: Pos2, radius: f32, color: Color32, dark: bool, intensity: f32) {
     let intensity = intensity.clamp(0.0, 1.5);

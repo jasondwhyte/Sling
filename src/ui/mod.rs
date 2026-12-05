@@ -2,6 +2,7 @@ pub mod header;
 pub mod inspector;
 pub mod profile_modal;
 pub mod radar;
+pub mod settings;
 pub mod table;
 pub mod theme;
 pub mod wafer;
@@ -13,13 +14,16 @@ use crate::export::{build_csv_export, build_json_export, write_export_file};
 use crate::filter::HostFilter;
 use crate::model::{AppConfig, CompiledProfile, LensMode, Profile, ThemeMode};
 use crate::ui::header::{render_status_footer, render_top_header, HeaderAction};
-use crate::ui::inspector::{render_inspector_panel, AliasEditState, InspectorAction, INSPECTOR_SCROLL_GUTTER};
+use crate::ui::inspector::{
+    render_inspector_panel, AliasEditState, InspectorAction, INSPECTOR_SCROLL_GUTTER,
+};
 use crate::ui::profile_modal::{render_profile_modal, ModalOutcome, ProfileEditorState};
 use crate::ui::radar::{render_orbital_radar, RadarViewState};
+use crate::ui::settings::render_settings_window;
 use crate::ui::table::{render_table_lens, TableViewState};
 use crate::ui::theme::{apply_egui_theme, Palette};
 use crate::ui::wafer::render_wafer_deck;
-use eframe::egui::{self, Key, Modifiers, Stroke};
+use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, Stroke};
 use std::net::IpAddr;
 use std::sync::{mpsc, Arc, PoisonError};
 use std::thread;
@@ -134,7 +138,12 @@ fn summarize_unresolved(specs: &[(String, String)]) -> Option<String> {
     Some(if specs.len() == 1 {
         format!("1 target issue in '{}': {}", group, msg)
     } else {
-        format!("{} target issues; first in '{}': {}", specs.len(), group, msg)
+        format!(
+            "{} target issues; first in '{}': {}",
+            specs.len(),
+            group,
+            msg
+        )
     })
 }
 
@@ -169,6 +178,9 @@ pub struct SlingApp {
     radar_state: RadarViewState,
     table_state: TableViewState,
     profile_modal: ProfileEditorState,
+    settings_open: bool,
+    /// A setting changed but has not been written yet (see the settings window).
+    settings_unsaved: bool,
     pulse_phase: f32,
     last_frame: Instant,
     theme_applied: Option<ThemeMode>,
@@ -267,6 +279,8 @@ impl SlingApp {
             radar_state: RadarViewState::default(),
             table_state: TableViewState::default(),
             profile_modal: ProfileEditorState::default(),
+            settings_open: false,
+            settings_unsaved: false,
             pulse_phase: 0.0,
             last_frame: Instant::now(),
             toast: None,
@@ -373,7 +387,13 @@ impl SlingApp {
     }
 
     fn switch_profile(&mut self, profile_id: &str) {
-        if let Some(prof) = self.cfg.profiles.iter().find(|p| p.id == profile_id).cloned() {
+        if let Some(prof) = self
+            .cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        {
             self.cfg.active_profile_id = prof.id.clone();
             // DNS-less compile first (instant); resolve hostnames in the background only if
             // the profile actually has some.
@@ -409,7 +429,10 @@ impl SlingApp {
 impl eframe::App for SlingApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.1);
+        let dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
         self.last_frame = now;
 
         // Re-apply theme whenever toggled
@@ -455,11 +478,22 @@ impl eframe::App for SlingApp {
             ctx.memory(|m| m.had_focus_last_frame(egui::Id::new("sling_filter_input")));
         let mut shortcut_changed_cfg = false;
         let mut shortcut_sweep = false;
+        // Chords are matched on the key event's own modifiers: a quick tap can press and release
+        // Ctrl before the frame runs, leaving the frame-level modifiers empty.
+        let (ctrl_k, ctrl_comma) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, Key::K)),
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, Key::Comma)),
+            )
+        });
+        if ctrl_k {
+            self.focus_filter_next = true;
+        }
+        if ctrl_comma && !self.profile_modal.open {
+            self.settings_open = true;
+        }
         ctx.input(|i| {
-            if i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::K) {
-                self.focus_filter_next = true;
-            }
-            if !wants_kb && !self.profile_modal.open {
+            if !wants_kb && !self.profile_modal.open && !self.settings_open {
                 let lens_key = [
                     (Key::Num1, LensMode::Split),
                     (Key::Num2, LensMode::Radar),
@@ -496,6 +530,8 @@ impl eframe::App for SlingApp {
             if i.key_pressed(Key::Escape) {
                 if self.profile_modal.open {
                     self.profile_modal.open = false;
+                } else if self.settings_open {
+                    self.settings_open = false;
                 } else if !self.filter_text.is_empty() && (wants_kb || filter_was_focused) {
                     self.filter_text.clear();
                 } else if self.selected_host.is_some() {
@@ -542,6 +578,7 @@ impl eframe::App for SlingApp {
             HeaderAction::None => {}
             HeaderAction::SelectProfile(id) => self.switch_profile(&id),
             HeaderAction::OpenProfileModal => self.profile_modal.open_from(&self.cfg),
+            HeaderAction::OpenSettings => self.settings_open = true,
             HeaderAction::TriggerSweep => {
                 self.trigger_sweep(snap.paused, "Running full CIDR discovery sweep…");
             }
@@ -654,7 +691,11 @@ impl eframe::App for SlingApp {
 
         // 4. Primary Uncluttered Canvas Stage
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg_canvas).inner_margin(egui::Margin::ZERO))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_canvas)
+                    .inner_margin(egui::Margin::ZERO),
+            )
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
                 let split_layout = compute_split_layout(full.width(), self.split_ratio);
@@ -670,8 +711,14 @@ impl eframe::App for SlingApp {
                         };
                         let split_x = full.left() + radar_w;
 
-                        let left_rect = egui::Rect::from_min_max(full.left_top(), egui::Pos2::new(split_x, full.bottom()));
-                        let right_rect = egui::Rect::from_min_max(egui::Pos2::new(split_x + 1.0, full.top()), full.right_bottom());
+                        let left_rect = egui::Rect::from_min_max(
+                            full.left_top(),
+                            egui::Pos2::new(split_x, full.bottom()),
+                        );
+                        let right_rect = egui::Rect::from_min_max(
+                            egui::Pos2::new(split_x + 1.0, full.top()),
+                            full.right_bottom(),
+                        );
 
                         ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                             render_orbital_radar(
@@ -691,18 +738,30 @@ impl eframe::App for SlingApp {
                             egui::Pos2::new(split_x, full.center().y),
                             egui::Vec2::new(7.0, full.height()),
                         );
-                        let div_resp = ui.interact(div_rect, ui.id().with("split_div"), egui::Sense::drag());
+                        let div_resp =
+                            ui.interact(div_rect, ui.id().with("split_div"), egui::Sense::drag());
                         if div_resp.hovered() || div_resp.dragged() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
                         if div_resp.dragged() && full.width() > 560.0 {
-                            self.split_ratio = ((self.split_ratio * full.width() + div_resp.drag_delta().x)
+                            self.split_ratio = ((self.split_ratio * full.width()
+                                + div_resp.drag_delta().x)
                                 / full.width())
                             .clamp(0.28, 0.72);
                         }
                         ui.painter().line_segment(
-                            [egui::Pos2::new(split_x, full.top()), egui::Pos2::new(split_x, full.bottom())],
-                            Stroke::new(1.0_f32, if div_resp.hovered() || div_resp.dragged() { p.accent } else { p.border }),
+                            [
+                                egui::Pos2::new(split_x, full.top()),
+                                egui::Pos2::new(split_x, full.bottom()),
+                            ],
+                            Stroke::new(
+                                1.0_f32,
+                                if div_resp.hovered() || div_resp.dragged() {
+                                    p.accent
+                                } else {
+                                    p.border
+                                },
+                            ),
                         );
 
                         ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
@@ -766,6 +825,20 @@ impl eframe::App for SlingApp {
             self.switch_profile(&active_profile_id);
         }
 
+        // 6. Settings window: changes go to the engine right away and are saved.
+        // While a slider is being dragged the file is written once, on release.
+        if render_settings_window(ctx, &mut self.settings_open, &mut self.cfg, &p) {
+            self.engine
+                .send(EngineCommand::UpdateSettings(EngineSettings::from_config(
+                    &self.cfg,
+                )));
+            self.settings_unsaved = true;
+        }
+        if self.settings_unsaved && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings_unsaved = false;
+            self.request_persist();
+        }
+
         // At most one config write per frame, however many changes asked for one.
         self.flush_persist();
 
@@ -780,6 +853,9 @@ impl eframe::App for SlingApp {
         // Don't lose an alias that was being typed when the window closed.
         if self.alias_edit.commit(&mut self.cfg.annotations) {
             self.alias_edit.take_persist_request();
+            self.request_persist();
+        }
+        if std::mem::take(&mut self.settings_unsaved) {
             self.request_persist();
         }
         self.flush_persist();
@@ -851,7 +927,10 @@ mod tests {
     #[test]
     fn unresolved_summary_counts_and_quotes_first() {
         assert_eq!(summarize_unresolved(&[]), None);
-        let one = vec![("Edge".to_string(), "Could not parse or resolve 'nas.lan'".to_string())];
+        let one = vec![(
+            "Edge".to_string(),
+            "Could not parse or resolve 'nas.lan'".to_string(),
+        )];
         assert_eq!(
             summarize_unresolved(&one).unwrap(),
             "1 target issue in 'Edge': Could not parse or resolve 'nas.lan'"
