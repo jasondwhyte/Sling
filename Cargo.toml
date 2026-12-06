@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Sling — Sleek, tiny, portable multi-network Orbital Radar & 16x16 Wafer ping/discovery instrument for Windows and Linux Wayland"
 license = "MIT"
-repository = "https://github.com/analogproblems/Sling"
+repository = "https://github.com/jasondwhyte/Sling"
 
 [[bin]]
 name = "sling"

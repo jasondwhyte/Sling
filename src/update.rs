@@ -15,8 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Repository whose releases Sling updates from.
-pub const REPO: &str = "analogproblems/Sling";
+/// Repository whose releases Sling updates from: the one CI built this binary in
+/// (`SLING_REPO`, set from `github.repository`), else Sling's home repository.
+pub const REPO: &str = match option_env!("SLING_REPO") {
+    Some(repo) if !repo.is_empty() => repo,
+    _ => "jasondwhyte/Sling",
+};
 const API_ROOT: &str = "https://api.github.com";
 /// Release tags are `build-<N>`.
 const TAG_PREFIX: &str = "build-";
@@ -216,7 +220,7 @@ fn describe_error(err: ureq::Error, has_token: bool) -> String {
             REPO
         ),
         ureq::Error::StatusCode(404) => format!(
-            "Cannot see {}'s releases (404). While the repository is private, add a GitHub token.",
+            "Cannot see {}'s releases (404). If the repository is private, add a GitHub token.",
             REPO
         ),
         ureq::Error::StatusCode(code) => format!("GitHub answered HTTP {}.", code),
