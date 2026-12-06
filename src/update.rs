@@ -196,14 +196,25 @@ fn api_get(
     accept: &str,
     token: Option<&str>,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
-    let mut req = agent
-        .get(url)
-        .header("Accept", accept)
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(t) = token {
-        req = req.header("Authorization", format!("Bearer {}", t));
+    let send = |token: Option<&str>| {
+        let mut req = agent
+            .get(url)
+            .header("Accept", accept)
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(t) = token {
+            req = req.header("Authorization", format!("Bearer {}", t));
+        }
+        req.call()
+    };
+    match send(token) {
+        // GitHub answers 401 for an expired or revoked token even on a public repository,
+        // so a token left over from when the repository was private must not block
+        // updates: retry without it, and report the rejected token only if that fails too.
+        Err(ureq::Error::StatusCode(401)) if token.is_some() => {
+            send(None).map_err(|_| describe_error(ureq::Error::StatusCode(401), true))
+        }
+        result => result.map_err(|e| describe_error(e, token.is_some())),
     }
-    req.call().map_err(|e| describe_error(e, token.is_some()))
 }
 
 fn describe_error(err: ureq::Error, has_token: bool) -> String {
@@ -699,6 +710,65 @@ mod tests {
         assert!(verify_download(n, [0; 32], 4, sha).unwrap_err().contains("corrupted"));
         // More bytes than the release lists stops the copy.
         assert!(copy_hashing(&mut &data[..], &mut Vec::new(), 3, &|_, _| {}).is_err());
+    }
+
+    /// Serve `responses` (status, body) to successive connections on a local port and record
+    /// whether each request carried an Authorization header.
+    fn serve(responses: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<bool>>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/releases", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut saw_auth = Vec::new();
+            for (status, body) in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+                let mut auth = false;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.to_ascii_lowercase().starts_with("authorization:") {
+                        auth = true;
+                    }
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                saw_auth.push(auth);
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+            saw_auth
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn rejected_token_falls_back_to_anonymous_access() {
+        // Public repository, stale token: the anonymous retry succeeds.
+        let (url, server) = serve(vec![(401, "{}"), (200, "[]")]);
+        let resp = api_get(&agent(false), &url, "application/json", Some("stale")).unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(server.join().unwrap(), vec![true, false]);
+
+        // Private repository, stale token: the token is reported, not the anonymous 404.
+        let (url, server) = serve(vec![(401, "{}"), (404, "{}")]);
+        let err = api_get(&agent(false), &url, "application/json", Some("stale")).unwrap_err();
+        assert!(err.contains("rejected the token"), "{}", err);
+        assert_eq!(server.join().unwrap(), vec![true, false]);
+
+        // Without a token there is nothing to retry.
+        let (url, server) = serve(vec![(404, "{}")]);
+        let err = api_get(&agent(false), &url, "application/json", None).unwrap_err();
+        assert!(err.contains("404"), "{}", err);
+        assert_eq!(server.join().unwrap(), vec![false]);
     }
 
     #[test]
