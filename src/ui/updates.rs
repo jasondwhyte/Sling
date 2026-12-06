@@ -434,9 +434,9 @@ pub fn render_updates_section(
     note(
         ui,
         &format!(
-            "Needed only while {} is private: a fine-grained token with read-only access to \
-             Contents on that repository. It is saved in Sling's config file; leave it empty to \
-             use the {} environment variable instead.",
+            "Optional. Needed only if {} is private: a fine-grained token with read-only access \
+             to Contents on that repository. It is saved in Sling's config file; leave it empty \
+             to use the {} environment variable instead.",
             update::REPO,
             UPDATE_TOKEN_ENV
         ),
