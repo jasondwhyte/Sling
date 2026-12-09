@@ -28,7 +28,6 @@ pub fn render_top_header(
     focus_filter: &mut bool,
     match_count: Option<usize>,
     update_badge: Option<&UpdateBadge>,
-    pulse_phase: f32,
     p: &Palette,
 ) -> HeaderAction {
     let mut action = HeaderAction::None;
@@ -44,11 +43,13 @@ pub fn render_top_header(
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                // One height for every control in the bar, so boxes and text share a centre line.
+                ui.spacing_mut().interact_size.y = CTRL_H;
                 let layout = HeaderLayout::for_width(ui.available_width());
 
                 // 1. Sling Logo Mark + Wordmark (the wordmark gives way on narrow windows)
                 let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                paint_sling_mark(ui.painter(), mark_rect.center(), 9.0, p, pulse_phase);
+                paint_sling_mark(ui.painter(), mark_rect.center(), 9.0, p);
                 if layout.wordmark {
                     ui.label(
                         egui::RichText::new("SLING")
@@ -69,7 +70,7 @@ pub fn render_top_header(
                     .unwrap_or("Profile");
 
                 // ComboBox truncates against the available width, so give it exactly its slot.
-                ui.allocate_ui(Vec2::new(layout.combo_w, 28.0), |ui| {
+                ui.allocate_ui(Vec2::new(layout.combo_w, CTRL_H), |ui| {
                     egui::ComboBox::from_id_salt("sling_profile_combo")
                         .selected_text(egui::RichText::new(active_name).font(sans(12.0)).color(p.text_primary))
                         .width(layout.combo_w)
@@ -97,7 +98,7 @@ pub fn render_top_header(
 
                 if ui
                     .add(
-                        egui::Button::new(egui::RichText::new("Edit").font(sans(11.5)).color(p.text_secondary))
+                        bar_button(egui::RichText::new("Edit").font(sans(BAR_FONT)).color(p.text_secondary))
                             .fill(p.bg_elevated)
                             .stroke(Stroke::new(1.0_f32, p.border)),
                     )
@@ -108,7 +109,7 @@ pub fn render_top_header(
                 }
                 if ui
                     .add(
-                        egui::Button::new(
+                        bar_button(
                             egui::RichText::new("⚙")
                                 .font(sans(13.0))
                                 .color(p.text_secondary),
@@ -124,8 +125,8 @@ pub fn render_top_header(
                 if let Some(badge) = update_badge {
                     if ui
                         .add(
-                            egui::Button::new(
-                                egui::RichText::new(&badge.label).font(mono(10.5)).color(badge.color),
+                            bar_button(
+                                egui::RichText::new(&badge.label).font(sans(BAR_FONT)).color(badge.color),
                             )
                             .fill(with_alpha(badge.color, if p.dark { 24 } else { 20 }))
                             .stroke(Stroke::new(1.0_f32, with_alpha(badge.color, 95))),
@@ -152,7 +153,7 @@ pub fn render_top_header(
                 let filter_w = filter_box_width(ui.available_width(), right_w, extras_w, spacing);
                 let te_id = egui::Id::new("sling_filter_input");
                 let resp = ui.add_sized(
-                    [filter_w, 27.0],
+                    [filter_w, CTRL_H],
                     egui::TextEdit::singleline(filter_text)
                         .id(te_id)
                         .hint_text(filter_hint(filter_w))
@@ -191,7 +192,7 @@ pub fn render_top_header(
                     };
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new(theme_lbl).font(sans(11.0)).color(p.text_secondary))
+                            bar_button(egui::RichText::new(theme_lbl).font(sans(BAR_FONT)).color(p.text_secondary))
                                 .fill(p.bg_elevated)
                                 .stroke(Stroke::new(1.0_f32, p.border)),
                         )
@@ -202,8 +203,11 @@ pub fn render_top_header(
                     }
 
                     // Export menu
-                    ui.menu_button(
-                        egui::RichText::new("Export").font(sans(11.0)).color(p.text_secondary),
+                    egui::menu::menu_custom_button(
+                        ui,
+                        bar_button(egui::RichText::new("Export").font(sans(BAR_FONT)).color(p.text_secondary))
+                            .fill(p.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, p.border)),
                         |ui| {
                             ui.set_min_width(148.0);
                             if ui.button("Save JSON Snapshot").clicked() {
@@ -231,11 +235,7 @@ pub fn render_top_header(
                         let pause_txt = if snap.paused { "Paused" } else { "Live" };
                         if ui
                             .add(
-                                egui::Button::new(
-                                    egui::RichText::new(format!("● {}", pause_txt))
-                                        .font(mono(10.5))
-                                        .color(pause_col),
-                                )
+                                bar_button(status_label(pause_txt, pause_col))
                                 .fill(with_alpha(pause_col, if p.dark { 24 } else { 20 }))
                                 .stroke(Stroke::new(1.0_f32, with_alpha(pause_col, 95))),
                             )
@@ -253,8 +253,8 @@ pub fn render_top_header(
                         };
                         if ui
                             .add(
-                                egui::Button::new(
-                                    egui::RichText::new(sweep_txt).font(mono(10.5)).color(
+                                bar_button(
+                                    egui::RichText::new(sweep_txt).font(sans(BAR_FONT)).color(
                                         if snap.sweep_in_progress {
                                             p.cyan
                                         } else {
@@ -287,6 +287,11 @@ pub fn render_top_header(
                             .corner_radius(CornerRadius::same(7))
                             .inner_margin(egui::Margin::same(2))
                             .show(ui, |ui| {
+                                // The frame adds 2 px margin + 1 px stroke on each side. Set the
+                                // row height before the row is laid out, or it stays CTRL_H.
+                                let seg_h = CTRL_H - 6.0;
+                                ui.spacing_mut().interact_size.y = seg_h;
+                                ui.spacing_mut().button_padding.y = 1.0;
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
                                     for (mode, label, hint) in [
@@ -300,7 +305,7 @@ pub fn render_top_header(
                                             .add(
                                                 egui::Button::new(
                                                     egui::RichText::new(label)
-                                                        .font(sans(11.0))
+                                                        .font(sans(BAR_FONT))
                                                         .color(if active {
                                                             p.text_primary
                                                         } else {
@@ -317,6 +322,7 @@ pub fn render_top_header(
                                                 } else {
                                                     Stroke::NONE
                                                 })
+                                                .min_size(Vec2::new(0.0, seg_h))
                                                 .corner_radius(CornerRadius::same(5)),
                                             )
                                             .on_hover_text(hint);
@@ -333,6 +339,31 @@ pub fn render_top_header(
         });
 
     action
+}
+
+/// Height of every control in the top bar.
+const CTRL_H: f32 = 28.0;
+/// Label size shared by the top bar's buttons.
+const BAR_FONT: f32 = 11.0;
+
+/// A top-bar button: full control height, so it lines up with the picker and the filter box.
+fn bar_button<'a>(text: impl Into<egui::WidgetText>) -> egui::Button<'a> {
+    egui::Button::new(text).min_size(Vec2::new(0.0, CTRL_H))
+}
+
+/// "● Live" style label. The dot comes from the mono font (the UI font has no such glyph)
+/// and is centred on the text beside it.
+fn status_label(text: &str, color: egui::Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |font| egui::TextFormat {
+        font_id: font,
+        color,
+        valign: egui::Align::Center,
+        ..Default::default()
+    };
+    job.append("●", 0.0, fmt(mono(9.0)));
+    job.append(text, 6.0, fmt(sans(BAR_FONT)));
+    job
 }
 
 /// Responsive choices for the header's left-hand block at a given header width.

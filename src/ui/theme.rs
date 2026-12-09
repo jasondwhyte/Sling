@@ -248,12 +248,12 @@ pub fn paint_glow_dot(painter: &Painter, center: Pos2, radius: f32, color: Color
 }
 
 /// Custom vector Sling orbital logo mark — razor sharp at any DPI.
-pub fn paint_sling_mark(painter: &Painter, center: Pos2, radius: f32, p: &Palette, pulse_phase: f32) {
+pub fn paint_sling_mark(painter: &Painter, center: Pos2, radius: f32, p: &Palette) {
     let r = radius;
     painter.circle_stroke(center, r, Stroke::new(1.3_f32, with_alpha(p.cyan, 180)));
     painter.circle_stroke(center, r * 0.56, Stroke::new(1.0_f32, with_alpha(p.emerald, 140)));
-    // Slingshot orbital tangent arc dot
-    let a = pulse_phase;
+    // Slingshot orbital tangent arc dot, parked at the upper right
+    let a = -std::f32::consts::FRAC_PI_4;
     let orbit = Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r);
     paint_glow_dot(painter, orbit, r * 0.22, p.emerald, p.dark, 1.0);
     painter.circle_filled(center, r * 0.22, p.cyan);

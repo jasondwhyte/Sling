@@ -6,7 +6,7 @@
 
 - **Multi-Lens Precision Telemetry UI (60 fps)**
   - **Orbital Latency Radar**: Concentric logarithmic RTT rings (`1ms` – `250ms+`), radial group sectors, smooth spring-interpolated nodes, real-time echo ripples, and jitter halos.
-  - **`16x16` Subnet Silicon Wafers**: Every `/24` CIDR rendered as a hex-addressed `0x00–0xFF` matrix glowing by live RTT temperature with echo-flash decay, paired with compact WAN Endpoint Beacon cards.
+  - **`16x16` Subnet Silicon Wafers**: Every `/24` CIDR rendered as a hex-addressed `0x00–0xFF` matrix coloured by live RTT temperature that scales with the window, paired with compact WAN Endpoint Beacon cards.
   - **Sortable Table Lens & Contextual Sparkline Inspector**: Clicking any host opens a focused live `250ms` turbo-ping sparkline inspector with Min/Avg/Max/Jitter/Loss metrics, MAC/vendor, service pills, custom aliases, and pinning.
   - **Obsidian & Daylight Themes**: Deep matte obsidian telemetry aesthetic with a one-click Daylight toggle (`T`).
 - **Profile-Based Multi-Subnet Monitor**
