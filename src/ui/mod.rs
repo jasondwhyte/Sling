@@ -183,7 +183,6 @@ pub struct SlingApp {
     settings_open: bool,
     /// A setting changed but has not been written yet (see the settings window).
     settings_unsaved: bool,
-    pulse_phase: f32,
     last_frame: Instant,
     theme_applied: Option<ThemeMode>,
     toast: Option<Toast>,
@@ -285,7 +284,6 @@ impl SlingApp {
             profile_modal: ProfileEditorState::default(),
             settings_open: false,
             settings_unsaved: false,
-            pulse_phase: 0.0,
             last_frame: Instant::now(),
             toast: None,
             sticky_toast: config_warning.map(|w| Toast::new(w, CONFIG_WARNING_TTL)),
@@ -471,10 +469,6 @@ impl eframe::App for SlingApp {
         let snapshot = Arc::clone(&self.engine.snapshot);
         let snap = snapshot.read().unwrap_or_else(PoisonError::into_inner);
 
-        if !snap.paused {
-            self.pulse_phase = (self.pulse_phase + dt * 1.9) % std::f32::consts::TAU;
-        }
-
         // Global keyboard shortcuts (ignored when typing into a TextEdit)
         let wants_kb = ctx.wants_keyboard_input();
         // egui drops keyboard focus on Escape before `update` runs, so ask whether the filter
@@ -576,7 +570,6 @@ impl eframe::App for SlingApp {
             &mut self.focus_filter_next,
             match_count,
             self.updater.header_badge(&p).as_ref(),
-            self.pulse_phase,
             &p,
         );
 

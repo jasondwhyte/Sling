@@ -1,13 +1,11 @@
 use crate::filter::HostFilter;
 use crate::model::{EndpointCardGroup, EngineSnapshot, HostAnnotation, HostStatus, WaferBlock};
 use crate::ui::theme::{
-    format_rtt, lerp_color, mono, paint_device_glyph, paint_elided, paint_glow_dot, sans,
-    with_alpha, Palette,
+    format_rtt, lerp_color, mono, paint_device_glyph, paint_elided, sans, with_alpha, Palette,
 };
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::time::Instant;
 
 pub fn render_wafer_deck(
     ui: &mut egui::Ui,
@@ -17,20 +15,27 @@ pub fn render_wafer_deck(
     selected_host: &mut Option<IpAddr>,
     p: &Palette,
 ) {
-    let now = Instant::now();
     let filter_active = !filter.is_empty();
 
     egui::Frame::new()
         .fill(p.bg_canvas)
-        .inner_margin(egui::Margin::symmetric(14, 12))
+        // The right margin is split with a gutter inside the scroll area, so the floating
+        // scroll bar sits beside the cards instead of over their right border.
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 14 - DECK_SCROLL_GUTTER as i8,
+            top: 12,
+            bottom: 12,
+        })
         .show(ui, |ui| {
             let view_h = ui.available_height();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_max_width((ui.available_width() - DECK_SCROLL_GUTTER).max(0.0));
                     // Section 1: Explicit Endpoint Beacons (e.g., Global Edge / WAN targets)
                     for eg in &snap.endpoint_groups {
-                        render_endpoint_group_card(ui, eg, snap, annotations, filter, filter_active, selected_host, p, now);
+                        render_endpoint_group_card(ui, eg, snap, annotations, filter, filter_active, selected_host, p);
                         ui.add_space(12.0);
                     }
 
@@ -39,10 +44,23 @@ pub fn render_wafer_deck(
                         let (cols, card_w) =
                             wafer_deck_columns(ui.available_width(), snap.wafers.len());
                         let used_h = ui.cursor().top() - ui.min_rect().top();
-                        let grid_max =
-                            wafer_grid_max_side(view_h - used_h, snap.wafers.len() <= cols);
+                        // What a card adds around its grid is measured from the previous frame,
+                        // so one row of wafers ends exactly at the bottom of the view.
+                        let chrome_id = egui::Id::new("sling_wafer_card_chrome_h");
+                        let chrome_h = ui
+                            .data(|d| d.get_temp::<f32>(chrome_id))
+                            .unwrap_or(WAFER_CARD_CHROME_H);
+                        let grid_max_h = wafer_grid_max_height(
+                            view_h,
+                            used_h,
+                            chrome_h,
+                            snap.wafers.len() <= cols,
+                        );
+                        let grid_h =
+                            wafer_grid_metrics(wafer_card_content_width(card_w), grid_max_h).grid_h;
 
-                        for chunk in snap.wafers.chunks(cols) {
+                        for (row_idx, chunk) in snap.wafers.chunks(cols).enumerate() {
+                            let row_top = ui.cursor().top();
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = CARD_GAP;
                                 for wafer in chunk {
@@ -50,18 +68,24 @@ pub fn render_wafer_deck(
                                         ui,
                                         wafer,
                                         card_w,
-                                        grid_max,
+                                        grid_max_h,
                                         snap,
                                         annotations,
                                         filter,
                                         filter_active,
                                         selected_host,
                                         p,
-                                        now,
                                     );
                                 }
                             });
                             ui.add_space(12.0);
+                            if row_idx == 0 {
+                                let measured = ui.cursor().top() - row_top - grid_h;
+                                if (measured - chrome_h).abs() > 0.5 {
+                                    ui.data_mut(|d| d.insert_temp(chrome_id, measured));
+                                    ui.ctx().request_repaint();
+                                }
+                            }
                         }
                     }
 
@@ -95,7 +119,6 @@ fn render_endpoint_group_card(
     filter_active: bool,
     selected_host: &mut Option<IpAddr>,
     p: &Palette,
-    now: Instant,
 ) {
     let gcol = p.group_color(eg.group_accent);
     let alive = eg
@@ -161,13 +184,6 @@ fn render_endpoint_group_card(
                         let painter = ui.painter_at(tile_rect);
 
                         let col = p.rtt_color(host.last_rtt_ms, host.status);
-                        let flash = host
-                            .last_reply_at
-                            .map(|t| {
-                                (1.0 - (now.duration_since(t).as_secs_f32() / 0.42)).clamp(0.0, 1.0)
-                            })
-                            .unwrap_or(0.0);
-
                         let bg = if is_selected {
                             p.bg_hover
                         } else if resp.hovered() {
@@ -175,13 +191,7 @@ fn render_endpoint_group_card(
                         } else {
                             p.bg_elevated
                         };
-                        let border_col = if is_selected {
-                            p.accent
-                        } else if flash > 0.05 && (!filter_active || matches) {
-                            lerp_color(p.border, col, flash * 0.55)
-                        } else {
-                            p.border
-                        };
+                        let border_col = if is_selected { p.accent } else { p.border };
 
                         painter.rect_filled(tile_rect, CornerRadius::same(7), bg);
                         painter.rect_stroke(
@@ -240,6 +250,8 @@ fn render_endpoint_group_card(
         });
 }
 
+/// Space kept free right of the cards for the floating scroll bar (6 px wide).
+const DECK_SCROLL_GUTTER: f32 = 10.0;
 const CARD_GAP: f32 = 12.0;
 const CARD_MIN_W: f32 = 286.0;
 const CARD_MAX_COLS: usize = 3;
@@ -249,13 +261,15 @@ const CARD_CHROME_W: f32 = 26.0;
 const GRID_AXIS_LEFT: f32 = 18.0;
 const GRID_AXIS_TOP: f32 = 14.0;
 const GRID_GAP: f32 = 2.2;
-const GRID_MAX_SIDE: f32 = 340.0;
-/// Largest grid side when a single row of wafers can grow into spare height.
-const GRID_FILL_MAX_SIDE: f32 = 560.0;
-/// Height a wafer card adds around its grid: frame margins and stroke, the two-line header,
-/// the column-index strip, the footer line and spacing (measured from the rendered card).
-const WAFER_CARD_CHROME_H: f32 = 114.0;
+/// Smallest height offered to a grid, so a short window scrolls instead of crushing the cells.
+const GRID_MIN_H: f32 = 224.0;
+/// First-frame guess for the height a wafer card adds around its grid (frame margins and
+/// stroke, the two-line header, the column-index strip, the footer line and spacing); the
+/// real value is measured while rendering.
+const WAFER_CARD_CHROME_H: f32 = 132.0;
 const GRID_MIN_CELL: f32 = 4.0;
+/// Widest a cell gets relative to its height when a card is much wider than it is tall.
+const CELL_MAX_ASPECT: f32 = 4.0;
 
 /// Number of wafer cards per row and the outer width of each card, so that
 /// `cols * card_w + (cols - 1) * CARD_GAP <= avail_w` (whole pixels, never negative). Never
@@ -277,22 +291,39 @@ fn wafer_card_content_width(card_w: f32) -> f32 {
     (card_w - CARD_CHROME_W).max(0.0)
 }
 
-/// Upper bound on the grid side. Several rows of wafers keep the standard size so the deck
-/// scrolls evenly; a single row grows to fill the height left in the view, up to
-/// `GRID_FILL_MAX_SIDE`, instead of leaving an empty band under the cards.
-fn wafer_grid_max_side(remaining_h: f32, single_row: bool) -> f32 {
-    if !single_row {
-        return GRID_MAX_SIDE;
-    }
-    (remaining_h - WAFER_CARD_CHROME_H).clamp(GRID_MAX_SIDE, GRID_FILL_MAX_SIDE)
+/// Height available to each card's grid (the 16 rows, without the column-index strip). A single
+/// row of wafers fills the height left under whatever precedes it (`used_h`); several rows each
+/// get up to one full view, so a whole wafer is always visible at once while the deck scrolls.
+fn wafer_grid_max_height(view_h: f32, used_h: f32, chrome_h: f32, single_row: bool) -> f32 {
+    let avail = if single_row { view_h - used_h } else { view_h };
+    (avail - chrome_h).max(GRID_MIN_H)
 }
 
-/// Cell size and total grid side (without axis labels) for a 16x16 wafer grid that must fit
-/// in `content_w` together with the row-label column, and be at most `max_side`.
-fn wafer_grid_metrics(content_w: f32, max_side: f32) -> (f32, f32) {
-    let side = (content_w - GRID_AXIS_LEFT).min(max_side);
-    let cell = ((side - GRID_GAP * 15.0) / 16.0).floor().max(GRID_MIN_CELL);
-    (cell, cell * 16.0 + GRID_GAP * 15.0)
+/// Size of a 16x16 wafer grid (without axis labels) that scales with its card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GridMetrics {
+    cell_w: f32,
+    cell_h: f32,
+    grid_w: f32,
+    grid_h: f32,
+}
+
+/// Cells grow with the card: as wide as `content_w` allows next to the row-label column, as
+/// tall as `max_h` allows, never taller than wide and at most `CELL_MAX_ASPECT` times wider
+/// than tall. Whole pixels, so the cell edges stay crisp.
+fn wafer_grid_metrics(content_w: f32, max_h: f32) -> GridMetrics {
+    let gaps = GRID_GAP * 15.0;
+    let fill_w = ((content_w - GRID_AXIS_LEFT - gaps) / 16.0)
+        .floor()
+        .max(GRID_MIN_CELL);
+    let cell_h = ((max_h - gaps) / 16.0).floor().clamp(GRID_MIN_CELL, fill_w);
+    let cell_w = fill_w.min((cell_h * CELL_MAX_ASPECT).floor());
+    GridMetrics {
+        cell_w,
+        cell_h,
+        grid_w: cell_w * 16.0 + gaps,
+        grid_h: cell_h * 16.0 + gaps,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,14 +331,13 @@ fn render_single_wafer_card(
     ui: &mut egui::Ui,
     wafer: &WaferBlock,
     card_w: f32,
-    grid_max: f32,
+    grid_max_h: f32,
     snap: &EngineSnapshot,
     annotations: &HashMap<IpAddr, HostAnnotation>,
     filter: &HostFilter,
     filter_active: bool,
     selected_host: &mut Option<IpAddr>,
     p: &Palette,
-    now: Instant,
 ) {
     let gcol = p.group_color(wafer.group_accent);
 
@@ -401,16 +431,16 @@ fn render_single_wafer_card(
                 let axis_left = GRID_AXIS_LEFT;
                 let axis_top = GRID_AXIS_TOP;
                 let gap = GRID_GAP;
-                let (cell_sz, actual_grid) = wafer_grid_metrics(ui.available_width(), grid_max);
+                let m = wafer_grid_metrics(ui.available_width(), grid_max_h);
 
                 // Centre the grid in a wide card rather than leaving the space beside it empty.
                 let (row_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), axis_top + actual_grid),
+                    Vec2::new(ui.available_width(), axis_top + m.grid_h),
                     Sense::hover(),
                 );
                 let grid_rect = Rect::from_center_size(
                     row_rect.center(),
-                    Vec2::new(axis_left + actual_grid, axis_top + actual_grid),
+                    Vec2::new(axis_left + m.grid_w, axis_top + m.grid_h),
                 );
                 let resp = ui.interact(
                     grid_rect,
@@ -422,7 +452,7 @@ fn render_single_wafer_card(
 
                 // Column hex indices 0..F
                 for col in 0..16usize {
-                    let cx = origin.x + col as f32 * (cell_sz + gap) + cell_sz * 0.5;
+                    let cx = origin.x + col as f32 * (m.cell_w + gap) + m.cell_w * 0.5;
                     painter.text(
                         Pos2::new(cx, grid_rect.top() + 5.0),
                         Align2::CENTER_CENTER,
@@ -433,7 +463,7 @@ fn render_single_wafer_card(
                 }
                 // Row hex indices 00..F0
                 for row in 0..16usize {
-                    let cy = origin.y + row as f32 * (cell_sz + gap) + cell_sz * 0.5;
+                    let cy = origin.y + row as f32 * (m.cell_h + gap) + m.cell_h * 0.5;
                     painter.text(
                         Pos2::new(grid_rect.left() + 8.0, cy),
                         Align2::CENTER_CENTER,
@@ -449,9 +479,10 @@ fn render_single_wafer_card(
                 for idx in 0..256usize {
                     let row = idx / 16;
                     let col = idx % 16;
-                    let x = origin.x + col as f32 * (cell_sz + gap);
-                    let y = origin.y + row as f32 * (cell_sz + gap);
-                    let crect = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(cell_sz));
+                    let x = origin.x + col as f32 * (m.cell_w + gap);
+                    let y = origin.y + row as f32 * (m.cell_h + gap);
+                    let crect =
+                        Rect::from_min_size(Pos2::new(x, y), Vec2::new(m.cell_w, m.cell_h));
                     let oct = idx as u8;
 
                     if !wafer.active_mask[idx] {
@@ -469,22 +500,13 @@ fn render_single_wafer_card(
                     let ann = annotations.get(&ip);
                     let is_pinned = ann.map(|a| a.pinned).unwrap_or(false);
 
-                    let (fill, glow_flash) = if let Some(host) = snap.hosts.get(&ip) {
+                    let fill = if let Some(host) = snap.hosts.get(&ip) {
                         let matches = filter.matches(host, ann);
-                        let flash = host
-                            .last_reply_at
-                            .map(|t| {
-                                (1.0 - (now.duration_since(t).as_secs_f32() / 0.45)).clamp(0.0, 1.0)
-                            })
-                            .unwrap_or(0.0);
-
-                        let c = match host.status {
+                        match host.status {
                             HostStatus::Alive | HostStatus::Degraded => {
                                 let base = p.rtt_color(host.last_rtt_ms, host.status);
                                 if filter_active && !matches && !is_selected {
                                     with_alpha(base, 42)
-                                } else if flash > 0.05 {
-                                    lerp_color(base, Color32::WHITE, flash * if p.dark { 0.45 } else { 0.25 })
                                 } else {
                                     base
                                 }
@@ -497,25 +519,12 @@ fn render_single_wafer_card(
                                 }
                             }
                             HostStatus::Unknown => p.cell_idle,
-                        };
-                        (c, if host.status.is_reachable() && (!filter_active || matches) { flash } else { 0.0 })
+                        }
                     } else {
-                        (p.cell_idle, 0.0)
+                        p.cell_idle
                     };
 
                     painter.rect_filled(crect, CornerRadius::same(2), fill);
-
-                    // Subtle phosphor glow halo on freshly echoed cells
-                    if glow_flash > 0.12 && p.dark {
-                        paint_glow_dot(
-                            &painter,
-                            crect.center(),
-                            (cell_sz * 0.22).min(3.5),
-                            fill,
-                            true,
-                            glow_flash,
-                        );
-                    }
 
                     if is_pinned {
                         painter.circle_filled(
@@ -673,35 +682,57 @@ mod tests {
 
     #[test]
     fn grid_fits_inside_card_content() {
-        // From the narrowest card the deck produces (single pane at 840 px with the
-        // inspector open is ~480 px; a 3-column row bottoms out at CARD_MIN_W) upward.
         for w in (0..=1600).map(|w| w as f32 * 0.5) {
             let (_, card_w) = wafer_deck_columns(w, 99);
             let content = wafer_card_content_width(card_w);
-            let (cell, grid) = wafer_grid_metrics(content, GRID_MAX_SIDE);
-            assert!(cell >= GRID_MIN_CELL);
-            assert!((grid - (cell * 16.0 + GRID_GAP * 15.0)).abs() < 1e-3);
-            assert!(grid <= GRID_MAX_SIDE);
-            if content >= GRID_AXIS_LEFT + GRID_MIN_CELL * 16.0 + GRID_GAP * 15.0 {
-                assert!(GRID_AXIS_LEFT + grid <= content + 1e-3, "w={w} content={content} grid={grid}");
+            for max_h in [GRID_MIN_H, 340.0, 517.0, 900.0] {
+                let m = wafer_grid_metrics(content, max_h);
+                assert!(m.cell_h >= GRID_MIN_CELL && m.cell_w >= m.cell_h);
+                assert!(m.cell_w <= m.cell_h * CELL_MAX_ASPECT);
+                assert!(m.grid_h <= max_h);
+                if content >= GRID_AXIS_LEFT + GRID_MIN_CELL * 16.0 + GRID_GAP * 15.0 {
+                    assert!(
+                        GRID_AXIS_LEFT + m.grid_w <= content + 1e-3,
+                        "w={w} content={content} grid_w={}",
+                        m.grid_w
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn single_row_grid_grows_into_spare_height() {
-        assert_eq!(wafer_grid_max_side(2000.0, false), GRID_MAX_SIDE);
-        assert_eq!(wafer_grid_max_side(100.0, true), GRID_MAX_SIDE);
+    fn grid_scales_with_the_window() {
+        // Taller window: taller cells. Wider card: wider cells, up to the aspect limit.
+        let small = wafer_grid_metrics(900.0, 300.0);
+        let tall = wafer_grid_metrics(900.0, 600.0);
+        assert!(tall.cell_h > small.cell_h && tall.grid_h > small.grid_h);
+        let narrow = wafer_grid_metrics(500.0, 600.0);
+        let wide = wafer_grid_metrics(900.0, 600.0);
+        assert!(wide.cell_w > narrow.cell_w);
+        // Fills the card width when the aspect limit allows it.
+        assert!(wide.grid_w > 900.0 - GRID_AXIS_LEFT - 16.0);
+        // A narrow card keeps square cells rather than tall thin ones.
+        let m = wafer_grid_metrics(260.0, 900.0);
+        assert_eq!(m.cell_w, m.cell_h);
+        // No fixed ceiling: a very large window keeps growing the grid.
+        assert!(wafer_grid_metrics(3000.0, 1500.0).grid_h > 1400.0);
+    }
+
+    #[test]
+    fn grid_height_follows_the_view() {
+        // One row of wafers takes what is left under the endpoint cards.
         assert_eq!(
-            wafer_grid_max_side(WAFER_CARD_CHROME_H + 450.0, true),
-            450.0
+            wafer_grid_max_height(800.0, 150.0, 114.0, true),
+            650.0 - 114.0
         );
-        assert_eq!(wafer_grid_max_side(5000.0, true), GRID_FILL_MAX_SIDE);
-        // A grown grid is still limited by the card width.
-        let (_, grid) = wafer_grid_metrics(300.0, GRID_FILL_MAX_SIDE);
-        assert!(GRID_AXIS_LEFT + grid <= 300.0);
-        let (_, grid) = wafer_grid_metrics(2000.0, 450.0);
-        assert!(grid <= 450.0 && grid > 430.0);
+        // Several rows: each card may use one whole view.
+        assert_eq!(
+            wafer_grid_max_height(800.0, 150.0, 114.0, false),
+            800.0 - 114.0
+        );
+        // A short window scrolls instead of shrinking the grid to nothing.
+        assert_eq!(wafer_grid_max_height(200.0, 150.0, 114.0, true), GRID_MIN_H);
     }
 
     #[test]
