@@ -102,7 +102,8 @@ impl PreviewSummary {
 /// One entry of `compile_profile(..).unresolved_specs`, classified for display.
 #[derive(Debug, PartialEq)]
 struct PreviewIssue {
-    group: String,
+    /// Position of the group the entry belongs to, among all the profile's groups.
+    group_idx: usize,
     message: String,
     /// Looks like a hostname that the preview could not resolve only because DNS is disabled
     /// there; it is resolved when the profile is scanned.
@@ -110,15 +111,15 @@ struct PreviewIssue {
 }
 
 impl PreviewIssue {
-    fn classify(group: String, message: String) -> Self {
+    fn classify(group_idx: usize, message: String) -> Self {
         match unresolved_spec_name(&message).filter(|s| looks_like_hostname(s)) {
             Some(host) => Self {
                 message: format!("'{}' is a hostname, will be resolved when scanned", host),
-                group,
+                group_idx,
                 pending_dns: true,
             },
             None => Self {
-                group,
+                group_idx,
                 message,
                 pending_dns: false,
             },
@@ -130,6 +131,11 @@ fn compute_preview(prof: &Profile, buffers: &[String]) -> PreviewSummary {
     let mut preview_prof = prof.clone();
     for (g, b) in preview_prof.groups.iter_mut().zip(buffers.iter()) {
         g.targets = parse_bulk_specs(b);
+    }
+    // The compiler reports issues by group name, and names need not be unique: compile with
+    // each group named after its position so an issue can be traced back to its group.
+    for (i, g) in preview_prof.groups.iter_mut().enumerate() {
+        g.name = i.to_string();
     }
     // No DNS here: this runs on the UI thread.
     let compiled = compile_profile(&preview_prof, false);
@@ -151,7 +157,7 @@ fn compute_preview(prof: &Profile, buffers: &[String]) -> PreviewSummary {
         issues: compiled
             .unresolved_specs
             .into_iter()
-            .map(|(group, msg)| PreviewIssue::classify(group, msg))
+            .filter_map(|(group, msg)| Some(PreviewIssue::classify(group.parse().ok()?, msg)))
             .collect(),
     }
 }
@@ -261,6 +267,15 @@ impl ProfileEditorState {
         }
     }
 
+    /// Profile ids a new profile must not take: the drafts', and the active profile's even
+    /// after it was deleted here, so a new profile is never mistaken for the one being scanned.
+    fn taken_profile_ids(&self) -> impl Iterator<Item = &str> {
+        self.draft_profiles
+            .iter()
+            .map(|pr| pr.id.as_str())
+            .chain(std::iter::once(self.active_id.as_str()))
+    }
+
     fn apply_edit(&mut self, edit: Edit) {
         match edit {
             Edit::Select(idx) => {
@@ -269,7 +284,7 @@ impl ProfileEditorState {
                 }
             }
             Edit::NewProfile => {
-                let n = next_free_index("profile", self.draft_profiles.iter().map(|pr| pr.id.as_str()));
+                let n = next_free_index("profile", self.taken_profile_ids());
                 let prof = Profile {
                     id: format!("profile-{}", n),
                     name: format!("Custom Profile {}", n),
@@ -291,7 +306,7 @@ impl ProfileEditorState {
                 let Some(mut copy) = self.draft_profiles.get(self.selected_idx).cloned() else {
                     return;
                 };
-                copy.id = unique_id("profile", self.draft_profiles.iter().map(|pr| pr.id.as_str()));
+                copy.id = unique_id("profile", self.taken_profile_ids());
                 copy.name = format!("{} copy", copy.name);
                 let at = self.selected_idx + 1;
                 self.profile_targets.resize(self.draft_profiles.len(), 0);
@@ -828,8 +843,7 @@ impl GroupCard<'_> {
                         }
                         ui.add_space(5.0);
 
-                        // Group names label the issue list.
-                        if ui
+                                                if ui
                             .add_sized(
                                 [ui.available_width(), 22.0],
                                 egui::TextEdit::singleline(&mut group.name)
@@ -892,7 +906,7 @@ impl GroupCard<'_> {
                 });
 
                 // Real errors first, then hostnames awaiting DNS.
-                let mine = || self.issues.iter().filter(|i| group.enabled && i.group == group.name);
+                let mine = || self.issues.iter().filter(|i| group.enabled && i.group_idx == gi);
                 let ordered: Vec<&PreviewIssue> = mine()
                     .filter(|i| !i.pending_dns)
                     .chain(mine().filter(|i| i.pending_dns))
@@ -1053,6 +1067,32 @@ mod tests {
     }
 
     #[test]
+    fn new_profiles_never_reuse_the_deleted_active_profiles_id() {
+        let mut st = editor(vec![profile("starter", &["g"]), profile("profile-2", &["g"])], "profile-2");
+        st.apply_edit(Edit::DeleteProfile);
+        st.apply_edit(Edit::NewProfile);
+        assert_eq!(st.draft_profiles[1].id, "profile-3");
+        st.apply_edit(Edit::DuplicateProfile);
+        assert!(st.draft_profiles.iter().all(|p| p.id != "profile-2"));
+        // The active profile is gone, so a plain save scans the selected one.
+        st.apply_edit(Edit::Select(0));
+        assert_eq!(st.profile_to_scan(false), "starter");
+    }
+
+    #[test]
+    fn preview_issues_belong_to_one_group_even_when_names_repeat() {
+        let mut prof = profile("a", &["g1", "g2", "g3"]);
+        for g in &mut prof.groups {
+            g.name = "LAN".to_string();
+        }
+        prof.groups[0].enabled = false;
+        let buffers = ["10.0.0.1".to_string(), "10.0.1.1".to_string(), "10.0.2.300".to_string()];
+        let pv = compute_preview(&prof, &buffers);
+        let groups: Vec<usize> = pv.issues.iter().map(|i| i.group_idx).collect();
+        assert_eq!(groups, [2]);
+    }
+
+    #[test]
     fn unique_id_uses_count_plus_one_when_free() {
         assert_eq!(unique_id("profile", ["starter", "profile-2"]), "profile-3");
         assert_eq!(unique_id("group", Vec::<&str>::new()), "group-1");
@@ -1105,17 +1145,17 @@ mod tests {
 
     #[test]
     fn preview_issue_classification() {
-        let host = PreviewIssue::classify("LAN".into(), "Could not parse or resolve 'nas.local'".into());
+        let host = PreviewIssue::classify(2, "Could not parse or resolve 'nas.local'".into());
         assert!(host.pending_dns);
         assert!(host.message.contains("nas.local"));
         assert!(host.message.contains("resolved when scanned"));
 
-        let bad_ip = PreviewIssue::classify("LAN".into(), "Could not parse or resolve '10.0.0.300'".into());
+        let bad_ip = PreviewIssue::classify(2, "Could not parse or resolve '10.0.0.300'".into());
         assert!(!bad_ip.pending_dns);
         assert_eq!(bad_ip.message, "Could not parse or resolve '10.0.0.300'");
 
-        let too_big = PreviewIssue::classify("LAN".into(), "CIDR '10.0.0.0/8' exceeds 4096 host limit".into());
+        let too_big = PreviewIssue::classify(2, "CIDR '10.0.0.0/8' exceeds 4096 host limit".into());
         assert!(!too_big.pending_dns);
-        assert_eq!(too_big.group, "LAN");
+        assert_eq!(too_big.group_idx, 2);
     }
 }
