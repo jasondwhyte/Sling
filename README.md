@@ -37,9 +37,12 @@
 
 Every merge to `main` is built by CI and published as a GitHub release tagged `build-<N>` (N is the commit count of `main`) with `sling-windows-x86_64.exe`, `sling-linux-x86_64` and `SHA256SUMS` attached.
 
+Download the newest build from <https://github.com/jasondwhyte/Sling/releases/latest>.
+
 - Sling looks for a newer build at startup and every 6 hours (Settings → Updates, can be turned off) and shows an **Update** button in the header when one exists. Nothing installs until you click **Install**.
 - Installing downloads the new binary next to the running one, checks its size and the SHA-256 digest GitHub reports for it, swaps it in and restarts Sling with the same arguments. On Windows the old executable is parked as `sling.exe.old` and deleted on the next start. The folder Sling runs from must be writable.
 - Each build updates from the repository CI built it in (`jasondwhyte/Sling` for official builds). No sign-in is needed for a public repository; for a private one (a private fork, say) add a fine-grained personal access token with read-only **Contents** access in Settings → Updates (saved in `sling.json`) or set `SLING_GITHUB_TOKEN`.
+- Builds 21 and 24 were made before the repository moved and still ask for updates under its old name, `analogproblems/Sling`. GitHub redirects that name to `jasondwhyte/Sling`, so they find newer builds without any change; builds made after the move ask `jasondwhyte/Sling` directly.
 - Upgrading from build 21, which checked the then-private repository with a token: clear the token in Settings → Updates and unset `SLING_GITHUB_TOKEN` once the repository is public. Build 21 stops finding updates when a saved token expires or is revoked; later builds retry without a rejected token.
 - `sling --check-update` runs the same check from the command line; add `--download` to also download and verify the newest build without installing it.
 - Builds made with a plain `cargo build` report themselves as a "dev build" and are offered the newest release.
